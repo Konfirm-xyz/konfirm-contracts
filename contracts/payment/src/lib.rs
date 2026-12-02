@@ -364,6 +364,23 @@ mod test {
     use soroban_sdk::testutils::{Address as _, Events as _, MockAuth, MockAuthInvoke};
     use soroban_sdk::IntoVal;
 
+    // Minimal stand-in compliance contract for testing `require_allowed`
+    // against a real cross-contract call, without a `konfirm-compliance`
+    // dev-dependency. `blocked` is the one address `is_allowed` rejects.
+    #[contract]
+    struct MockCompliance;
+
+    #[contractimpl]
+    impl MockCompliance {
+        pub fn init(env: Env, blocked: Address) {
+            env.storage().instance().set(&symbol_short!("blocked"), &blocked);
+        }
+        pub fn is_allowed(env: Env, address: Address) -> bool {
+            let blocked: Address = env.storage().instance().get(&symbol_short!("blocked")).unwrap();
+            address != blocked
+        }
+    }
+
     fn setup(env: &Env) -> (PaymentContractClient<'_>, Address) {
         let admin = Address::generate(env);
         let contract_id = env.register(PaymentContract, ());
@@ -441,6 +458,26 @@ mod test {
         assert_eq!(res, Err(Ok(PaymentError::Paused)));
         let res = client.try_mark_refunded(&id);
         assert_eq!(res, Err(Ok(PaymentError::Paused)));
+    }
+
+    #[test]
+    fn blocked_address_rejected_once_compliance_is_configured() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin) = setup(&env);
+        let merchant = Address::generate(&env);
+        let payer = Address::generate(&env);
+        let tx_hash = BytesN::from_array(&env, &[9u8; 32]);
+
+        // Before set_compliance, screening is advisory-mode (skipped) —
+        // same blocked payer succeeds.
+        let compliance_id = env.register(MockCompliance, ());
+        let compliance_client = MockComplianceClient::new(&env, &compliance_id);
+        compliance_client.init(&payer);
+
+        client.set_compliance(&compliance_id);
+        let res = client.try_record_payment(&merchant, &payer, &1u64, &100_0000i128, &tx_hash);
+        assert_eq!(res, Err(Ok(PaymentError::ComplianceBlocked)));
     }
 
     #[test]
