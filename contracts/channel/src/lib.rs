@@ -242,6 +242,9 @@ impl ChannelContract {
         if ch.status != ChannelStatus::Open {
             return Err(ChannelError::NotOpen);
         }
+        if !Self::is_token_allowed(&env, &ch.token) {
+            return Err(ChannelError::TokenNotAllowed);
+        }
         if amount <= 0 {
             return Err(ChannelError::ZeroDeposit);
         }
@@ -911,6 +914,63 @@ mod test {
         let token_client = token::TokenClient::new(&env, &token_id);
         assert_eq!(token_client.balance(&contract_id), 800_0000i128);
         assert_eq!(token_client.balance(&payer), 1_000_0000i128 - 800_0000i128);
+    }
+
+    // set_token_allowed(token, false) must cap exposure on channels already
+    // open in that token too, not just block new open_channel calls.
+    #[test]
+    fn top_up_rejects_a_token_disallowed_after_the_channel_opened() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = setup_token(&env, &token_admin);
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
+
+        let payer = Address::generate(&env);
+        let payee = Address::generate(&env);
+        token_admin_client.mint(&payer, &1_000_0000i128);
+
+        let contract_id = env.register(ChannelContract, ());
+        let client = ChannelContractClient::new(&env, &contract_id);
+        client.initialize(&admin, &86_400u64);
+        client.set_token_allowed(&token_id, &true);
+        let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
+        let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
+
+        client.set_token_allowed(&token_id, &false);
+
+        let res = client.try_top_up(&payer, &id, &100_0000i128);
+        assert_eq!(res, Err(Ok(ChannelError::TokenNotAllowed)));
+        assert_eq!(client.get_channel_info(&id).deposited, 500_0000i128);
+    }
+
+    #[test]
+    fn opening_past_the_per_payer_cap_is_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let token_id = setup_token(&env, &token_admin);
+        let token_admin_client = token::StellarAssetClient::new(&env, &token_id);
+
+        let payer = Address::generate(&env);
+        token_admin_client.mint(&payer, &1_000_0000i128);
+
+        let contract_id = env.register(ChannelContract, ());
+        let client = ChannelContractClient::new(&env, &contract_id);
+        client.initialize(&admin, &86_400u64);
+        client.set_token_allowed(&token_id, &true);
+        let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
+
+        for _ in 0..MAX_OPEN_CHANNELS_PER_PAYER {
+            let payee = Address::generate(&env);
+            client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &10_0000i128, &None);
+        }
+
+        let payee = Address::generate(&env);
+        let res = client.try_open_channel(&payer, &payee, &token_id, &payer_pubkey, &10_0000i128, &None);
+        assert_eq!(res, Err(Ok(ChannelError::TooManyOpenChannels)));
     }
 
     #[test]

@@ -138,6 +138,64 @@ impl TreasuryContract {
         Ok(())
     }
 
+    /// Rotates the signer set and approval threshold. Requires `current_threshold`
+    /// distinct addresses from the CURRENT signer set to each authorize this
+    /// call — a quorum of the outgoing signers, not a single admin key, the
+    /// same "no one key moves this alone" spirit as every other money-moving
+    /// action here. Fails with `NotSigner` if any `current_approvals` address
+    /// isn't a current signer, `DuplicateSigner` if `current_approvals` or
+    /// `new_signers` repeats an address, `ThresholdNotMet` if fewer than the
+    /// current threshold of distinct current signers approved, and
+    /// `InvalidThreshold` unless `1 <= new_threshold <= new_signers.len()`.
+    pub fn rotate_signers(
+        env: Env,
+        current_approvals: Vec<Address>,
+        new_signers: Vec<Address>,
+        new_threshold: u32,
+    ) -> Result<(), TreasuryError> {
+        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        require_not_paused(&env, &DataKey::Paused)?;
+
+        let current_signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Signers)
+            .ok_or(TreasuryError::NotInitialized)?;
+        let current_threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::Threshold)
+            .ok_or(TreasuryError::NotInitialized)?;
+
+        for (i, approver) in current_approvals.iter().enumerate() {
+            if !current_signers.contains(&approver) {
+                return Err(TreasuryError::NotSigner);
+            }
+            if current_approvals.iter().skip(i + 1).any(|other| other == approver) {
+                return Err(TreasuryError::DuplicateSigner);
+            }
+            approver.require_auth();
+        }
+        if current_approvals.len() < current_threshold {
+            return Err(TreasuryError::ThresholdNotMet);
+        }
+
+        if new_threshold == 0 || new_threshold > new_signers.len() {
+            return Err(TreasuryError::InvalidThreshold);
+        }
+        for (i, signer) in new_signers.iter().enumerate() {
+            if new_signers.iter().skip(i + 1).any(|other| other == signer) {
+                return Err(TreasuryError::DuplicateSigner);
+            }
+        }
+
+        env.storage().instance().set(&DataKey::Signers, &new_signers);
+        env.storage().instance().set(&DataKey::Threshold, &new_threshold);
+        env.events()
+            .publish((symbol_short!("signerrot"),), (current_approvals.len() as u32, new_threshold));
+        Ok(())
+    }
+
     // Requires `who`'s auth and that `who` is in the signer set (`NotSigner`).
     fn require_signer(env: &Env, who: &Address) -> Result<(), TreasuryError> {
         who.require_auth();
@@ -454,6 +512,23 @@ mod test {
     use super::*;
     use soroban_sdk::testutils::Address as _;
 
+    // Minimal stand-in compliance contract for testing `require_allowed`
+    // against a real cross-contract call, without a `konfirm-compliance`
+    // dev-dependency. `blocked` is the one address `is_allowed` rejects.
+    #[contract]
+    struct MockCompliance;
+
+    #[contractimpl]
+    impl MockCompliance {
+        pub fn init(env: Env, blocked: Address) {
+            env.storage().instance().set(&symbol_short!("blocked"), &blocked);
+        }
+        pub fn is_allowed(env: Env, address: Address) -> bool {
+            let blocked: Address = env.storage().instance().get(&symbol_short!("blocked")).unwrap();
+            address != blocked
+        }
+    }
+
     fn setup(env: &Env) -> (TreasuryContractClient<'_>, Address, Vec<Address>, Address) {
         let admin = Address::generate(env);
         let token_admin = Address::generate(env);
@@ -540,6 +615,51 @@ mod test {
 
         let settlement = client.get_settlement(&id);
         assert_eq!(settlement.status, SettlementStatus::Pending, "a reverted execute must leave the settlement Pending, not Executed");
+    }
+
+    #[test]
+    fn blocked_merchant_rejected_once_compliance_is_configured() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, signers, _token) = setup(&env);
+        let merchant = Address::generate(&env);
+
+        let compliance_id = env.register(MockCompliance, ());
+        let compliance_client = MockComplianceClient::new(&env, &compliance_id);
+        compliance_client.init(&merchant);
+        client.set_compliance(&compliance_id);
+
+        let res = client.try_propose_settlement(&signers.get(0).unwrap(), &merchant, &1_000_0000i128);
+        assert_eq!(res, Err(Ok(TreasuryError::ComplianceBlocked)));
+    }
+
+    #[test]
+    fn rotate_signers_requires_current_threshold_and_takes_effect() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, signers, _token) = setup(&env);
+        let new_signers = vec![&env, Address::generate(&env), Address::generate(&env)];
+
+        // Below the current threshold (2): only one current signer approves.
+        let res = client.try_rotate_signers(&vec![&env, signers.get(0).unwrap()], &new_signers, &2u32);
+        assert_eq!(res, Err(Ok(TreasuryError::ThresholdNotMet)));
+
+        // Meeting the current threshold rotates the signer set and threshold.
+        client.rotate_signers(
+            &vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()],
+            &new_signers,
+            &2u32,
+        );
+
+        // Old signers can no longer act; new signers can, end to end.
+        let merchant = Address::generate(&env);
+        let res = client.try_propose_settlement(&signers.get(2).unwrap(), &merchant, &1_000_0000i128);
+        assert_eq!(res, Err(Ok(TreasuryError::NotSigner)));
+
+        let id = client.propose_settlement(&new_signers.get(0).unwrap(), &merchant, &1_000_0000i128);
+        client.approve_settlement(&new_signers.get(1).unwrap(), &id);
+        client.execute_settlement(&new_signers.get(0).unwrap(), &id);
+        assert_eq!(client.get_settlement(&id).status, SettlementStatus::Executed);
     }
 
     #[test]
