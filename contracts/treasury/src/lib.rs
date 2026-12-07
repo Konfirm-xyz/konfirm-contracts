@@ -559,6 +559,59 @@ mod test {
         let data: Val = id.into_val(&env);
         assert_eq!(env.events().all(), vec![&env, (client.address.clone(), topics, data)]);
     }
+
+    #[test]
+    fn non_admin_cannot_pause() {
+        use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+        use soroban_sdk::IntoVal;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _signers, _token) = setup(&env);
+        let non_admin = Address::generate(&env);
+
+        // Only the non-admin address authorizes the call, so pause's
+        // require_auth() on the stored admin must fail.
+        env.mock_auths(&[MockAuth {
+            address: &non_admin,
+            invoke: &MockAuthInvoke {
+                contract: &client.address,
+                fn_name: "pause",
+                args: ().into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client.try_pause().is_err());
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn non_admin_cannot_unpause() {
+        use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+        use soroban_sdk::IntoVal;
+
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, _signers, _token) = setup(&env);
+        let non_admin = Address::generate(&env);
+        client.pause();
+        assert!(client.is_paused());
+
+        // Same shape as the pause test: only the non-admin authorizes this
+        // call, so unpause's require_auth() on the stored admin must fail and
+        // the pause must stay in place.
+        env.mock_auths(&[MockAuth {
+            address: &non_admin,
+            invoke: &MockAuthInvoke {
+                contract: &client.address,
+                fn_name: "unpause",
+                args: ().into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client.try_unpause().is_err());
+        assert!(client.is_paused());
+    }
 }
 
 #[cfg(test)]
