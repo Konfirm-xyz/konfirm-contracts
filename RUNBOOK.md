@@ -51,6 +51,6 @@ Read back each new instance's storage and confirm it matches intent before point
 - `treasury`: signer set and threshold match the intended configuration.
 - `channel`: `challenge_period_secs` matches intent.
 - `compliance`: admin is correct and the block list has been re-applied.
-- `payment`: admin is correct.
+- `payment` / `treasury`: admin is correct, and each has `set_compliance` pointed at the (re)deployed `compliance` address — neither screens anything until this is set.
 
 Only after the read-back matches intent should you update the addresses in section 3 and cut over. If the read-back does not match, redeploy rather than trying to patch a mis-initialized instance (initialize is one-shot).
