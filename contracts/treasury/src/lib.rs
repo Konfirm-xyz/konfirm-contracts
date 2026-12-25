@@ -692,4 +692,4 @@ mod test {
 mod executed_event_test;
 
 #[cfg(test)]
-mod pending_committed_lifecycle_test;
+mod compliance_integration_test;
