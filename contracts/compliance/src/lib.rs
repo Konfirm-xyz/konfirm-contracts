@@ -103,6 +103,8 @@ impl ComplianceContract {
     /// a freshly deployed instance. Stores `admin` and seeds `Paused = false`.
     /// The host never runs a constructor twice and rejects direct calls to it.
     pub fn __constructor(env: Env, admin: Address) {
+        // The admin must sign the deploy: proves the key exists and consents.
+        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
         InitEvent { admin }.publish(&env);

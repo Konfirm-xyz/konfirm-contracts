@@ -170,6 +170,7 @@ impl TreasuryContract {
                 return Err(TreasuryError::DuplicateSigner);
             }
         }
+        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::Paused, &false);

@@ -151,6 +151,8 @@ stellar contract deploy \
 
 Constructor arguments per contract: `compliance` and `payment` take `--admin`; `treasury` takes `--admin --token --signers --threshold`; `channel` takes `--admin --challenge_period_secs`. Invalid arguments (`threshold` of 0 or above the signer count, a duplicate signer, a zero challenge period) abort the deploy, so no misconfigured instance is ever created. The constructor cannot be called again after deploy.
 
+**The admin must sign the deploy.** Each constructor calls `admin.require_auth()`, so a typo'd or unowned admin address makes the deploy fail instead of creating an instance nobody can pause. In practice: deploy with `--source` set to the admin account (`--admin` = the source account's address). A different admin's auth inside the constructor is non-root authorization, which recording-mode simulation rejects (verified in the soroban test host; not tried against RPC). For `compliance`, `payment` and `channel`, hand off to another admin afterwards with `set_admin`; `treasury` has no `set_admin`, so its admin is the deploying account for life.
+
 ### `treasury` deploy
 
 `treasury::__constructor(env, admin: Address, token: Address, signers: Vec<Address>, threshold: u32)` takes a `Vec<Address>` for `signers`. The Stellar CLI parses that as a **JSON array of quoted addresses** — a bare space-separated list will not work:

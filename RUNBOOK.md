@@ -22,6 +22,7 @@ For each contract being redeployed:
 1. Build the optimized wasm (see the README deploy section).
 2. Deploy the wasm with its constructor arguments after `--` (see the README). Setup happens inside the deploy transaction; there is no separate `initialize` call and nothing to front-run. A deploy with invalid arguments fails and creates no instance.
 3. Constructor arguments per contract:
+   - Every contract: `--admin` must be the deploying `--source` account (the constructor requires the admin's auth). Use `set_admin` afterwards to hand off (not available on `treasury`).
    - `treasury`: `--admin --token --signers --threshold`. Changing signers/threshold later needs `rotate_signers` with a quorum of the current signers.
    - `channel`: set `challenge_period_secs` (the Testnet instance uses 86400). It is a deployment parameter, not hard-coded.
    - `compliance` / `payment`: set the admin.

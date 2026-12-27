@@ -193,6 +193,7 @@ impl ChannelContract {
         if challenge_period_secs == 0 {
             return Err(ChannelError::InvalidChallengePeriod);
         }
+        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
         env.storage().instance().set(&DataKey::ChallengePeriod, &challenge_period_secs);

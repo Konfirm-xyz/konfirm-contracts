@@ -136,6 +136,8 @@ impl PaymentContract {
     /// before its deployer. Sets the admin, starts unpaused, and sets the
     /// first payment id to 1. The host rejects any later call to it.
     pub fn __constructor(env: Env, admin: Address) {
+        // The admin must sign the deploy: proves the key exists and consents.
+        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
         env.storage().instance().set(&DataKey::NextId, &1u64);
