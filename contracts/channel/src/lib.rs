@@ -540,6 +540,8 @@ impl ChannelContract {
 }
 
 #[cfg(test)]
+// Token amounts are written as <whole units>_<7 stroop digits> (e.g. 1_000_0000 = 1000 units).
+#[allow(clippy::inconsistent_digit_grouping)]
 mod test {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};

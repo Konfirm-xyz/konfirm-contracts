@@ -1,6 +1,6 @@
 #![no_std]
 
-use konfirm_common::{require_admin, require_not_paused, set_paused, CommonError};
+use konfirm_common::{require_admin, require_not_paused, CommonError};
 use soroban_sdk::{contract, contractclient, contracterror, contractevent, contractimpl, contracttype, token, vec, Address, Env, Vec};
 
 const TTL_THRESHOLD: u32 = 100;
@@ -56,6 +56,13 @@ pub struct SettlementExecutedEvent {
     pub merchant: Address,
     pub settlement_id: u64,
     pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignersRotatedEvent {
+    pub approvals: u32,
+    pub threshold: u32,
 }
 
 #[contractevent]
@@ -235,8 +242,11 @@ impl TreasuryContract {
 
         env.storage().instance().set(&DataKey::Signers, &new_signers);
         env.storage().instance().set(&DataKey::Threshold, &new_threshold);
-        env.events()
-            .publish((symbol_short!("signerrot"),), (current_approvals.len() as u32, new_threshold));
+        SignersRotatedEvent {
+            approvals: current_approvals.len(),
+            threshold: new_threshold,
+        }
+        .publish(&env);
         Ok(())
     }
 
@@ -552,8 +562,11 @@ impl TreasuryContract {
 }
 
 #[cfg(test)]
+// Token amounts are written as <whole units>_<7 stroop digits> (e.g. 1_000_0000 = 1000 units).
+#[allow(clippy::inconsistent_digit_grouping)]
 mod test {
     use super::*;
+    use soroban_sdk::symbol_short;
     use soroban_sdk::testutils::Address as _;
 
     // Minimal stand-in compliance contract for testing `require_allowed`
@@ -704,6 +717,26 @@ mod test {
         client.approve_settlement(&new_signers.get(1).unwrap(), &id);
         client.execute_settlement(&new_signers.get(0).unwrap(), &id);
         assert_eq!(client.get_settlement(&id).status, SettlementStatus::Executed);
+    }
+
+    #[test]
+    fn rotate_signers_emits_signers_rotated_event() {
+        use soroban_sdk::testutils::Events as _;
+        use soroban_sdk::Event as _;
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, signers, _token) = setup(&env);
+        let new_signers = vec![&env, Address::generate(&env)];
+        client.rotate_signers(
+            &vec![&env, signers.get(0).unwrap(), signers.get(1).unwrap()],
+            &new_signers,
+            &1u32,
+        );
+        let expected = SignersRotatedEvent { approvals: 2, threshold: 1 };
+        assert_eq!(
+            env.events().all().filter_by_contract(&client.address),
+            [expected.to_xdr(&env, &client.address)]
+        );
     }
 
     #[test]

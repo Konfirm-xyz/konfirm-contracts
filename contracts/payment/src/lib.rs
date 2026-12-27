@@ -1,6 +1,5 @@
 #![no_std]
 
-use konfirm_common::{require_admin, require_not_paused, set_paused, CommonError};
 use soroban_sdk::{contract, contractclient, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env};
 
 // This contract is an attestation layer, not an escrow. Funds for a checkout
@@ -389,8 +388,11 @@ impl PaymentContract {
 }
 
 #[cfg(test)]
+// Token amounts are written as <whole units>_<7 stroop digits> (e.g. 1_000_0000 = 1000 units).
+#[allow(clippy::inconsistent_digit_grouping)]
 mod test {
     use super::*;
+    use soroban_sdk::symbol_short;
     use soroban_sdk::testutils::{Address as _, MockAuth, MockAuthInvoke};
     use soroban_sdk::IntoVal;
 

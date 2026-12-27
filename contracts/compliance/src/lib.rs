@@ -1,6 +1,6 @@
 #![no_std]
 
-use konfirm_common::{require_admin, require_not_paused, set_paused, CommonError};
+use konfirm_common::CommonError;
 use soroban_sdk::{contract, contracterror, contractevent, contractimpl, contracttype, Address, Env};
 
 const TTL_THRESHOLD: u32 = 100;

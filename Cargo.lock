@@ -1114,7 +1114,6 @@ dependencies = [
 name = "konfirm-payment"
 version = "0.1.0"
 dependencies = [
- "konfirm-common",
  "soroban-sdk",
 ]
 
