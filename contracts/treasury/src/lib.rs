@@ -460,7 +460,8 @@ impl TreasuryContract {
 
     /// Signer-only, pause-gated. Any one signer (`caller`) can execute once the
     /// settlement's approval count reaches the threshold; fails with
-    /// `ThresholdNotMet` before then. Executing does not count as an approval.
+    /// `ThresholdNotMet` before then; only approvals from current signers count.
+    /// Executing does not count as an approval.
     /// Transfers `amount` of the payout token from the treasury to the
     /// merchant, then marks the settlement `Executed`. If the transfer traps,
     /// the whole call reverts and the settlement stays `Pending`. Also fails
@@ -489,7 +490,16 @@ impl TreasuryContract {
             .instance()
             .get(&DataKey::Threshold)
             .ok_or(TreasuryError::NotInitialized)?;
-        if settlement.approvals.len() < threshold {
+        // Only approvals from CURRENT signers count: after `rotate_signers`
+        // removes a key, approvals it gave earlier must not help reach the
+        // new threshold.
+        let signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::Signers)
+            .ok_or(TreasuryError::NotInitialized)?;
+        let live_approvals = settlement.approvals.iter().filter(|a| signers.contains(a)).count() as u32;
+        if live_approvals < threshold {
             return Err(TreasuryError::ThresholdNotMet);
         }
         Self::require_allowed(&env, &settlement.merchant)?;
@@ -1023,6 +1033,27 @@ mod expiry_test {
         advance(&env, MAX_PENDING_LIFETIME_SECS - 1);
         c.approve_settlement(&s.get(1).unwrap(), &id);
         c.execute_settlement(&s.get(2).unwrap(), &id);
+        assert_eq!(c.get_settlement(&id).status, SettlementStatus::Executed);
+    }
+
+    #[test]
+    fn approvals_from_rotated_out_signers_do_not_count() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, _token) = setup(&env);
+        let m = Address::generate(&env);
+        // Old signers 0 and 1 approve (2-of-3 met), then the set is rotated
+        // to fresh keys with the same threshold.
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        c.approve_settlement(&s.get(1).unwrap(), &id);
+        let n = vec![&env, Address::generate(&env), Address::generate(&env)];
+        c.rotate_signers(&vec![&env, s.get(0).unwrap(), s.get(1).unwrap()], &n, &2u32);
+        // One new signer alone must not be able to execute on stale approvals.
+        assert_eq!(c.try_execute_settlement(&n.get(0).unwrap(), &id), Err(Ok(TreasuryError::ThresholdNotMet)));
+        c.approve_settlement(&n.get(0).unwrap(), &id);
+        assert_eq!(c.try_execute_settlement(&n.get(0).unwrap(), &id), Err(Ok(TreasuryError::ThresholdNotMet)));
+        c.approve_settlement(&n.get(1).unwrap(), &id);
+        c.execute_settlement(&n.get(0).unwrap(), &id);
         assert_eq!(c.get_settlement(&id).status, SettlementStatus::Executed);
     }
 
