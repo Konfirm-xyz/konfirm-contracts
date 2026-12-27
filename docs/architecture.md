@@ -1,6 +1,6 @@
 # Architecture
 
-Four Soroban contracts plus a shared helper crate, one Cargo workspace. Each contract is an independent deployment with its own address and its own `initialize` call. The contracts do not call each other: there are no cross-contract invocations in this repo. The only external calls are to a SEP-41 token contract (`treasury` and `channel`). Anything that connects the four (for example, checking `compliance` before recording a `payment`) happens in the off-chain caller, `konfirm-backend`, not on-chain.
+Four Soroban contracts plus a shared helper crate, one Cargo workspace. Each contract is an independent deployment with its own address and its own constructor arguments. The contracts do not call each other: there are no cross-contract invocations in this repo. The only external calls are to a SEP-41 token contract (`treasury` and `channel`). Anything that connects the four (for example, checking `compliance` before recording a `payment`) happens in the off-chain caller, `konfirm-backend`, not on-chain.
 
 ## The four contracts
 
@@ -11,7 +11,7 @@ Four Soroban contracts plus a shared helper crate, one Cargo workspace. Each con
 | [`treasury`](../contracts/treasury/src/lib.rs) | Yes | Signers (propose, approve); anyone (execute, once the threshold is met) | 2-of-3 multisig settlement. Propose, then approve, then execute. Execution transfers the settlement token from the treasury's own balance. |
 | [`channel`](../contracts/channel/src/lib.rs) | Yes | Payer opens and tops up; payer or payee starts a close; admin holds and releases; anyone finalizes a close after the challenge period | Escrow-backed off-chain payment channels. The payer locks funds on open. The payee is paid by submitting signed cumulative checkpoints. A close starts a challenge period, and anyone can finalize it once that period has elapsed, refunding the unclaimed remainder to the payer. |
 
-Each contract also has an `initialize` entry point (one-shot, rejects a second call) and a `pause` / `unpause` pair. Pausing blocks mutations. `is_allowed` (compliance) and `checkpoint` (channel) are documented exceptions to the pause rule. See `CONTRIBUTING.md` for the authorization convention.
+Each contract is configured by a `__constructor` that runs once, atomically, inside the deploy transaction (there is no `initialize`), and a `pause` / `unpause` pair. Pausing blocks mutations. `is_allowed` (compliance) and `checkpoint` (channel) are documented exceptions to the pause rule. See `CONTRIBUTING.md` for the authorization convention.
 
 ## The shared helper crate
 
@@ -51,9 +51,9 @@ Today no contract calls another contract's address, and that is correct for the 
 
 ## Things to know before changing anything
 
-- **Deploy and initialize are separate steps.** The contracts have no constructor. A deployed but uninitialized contract rejects admin calls with `NotInitialized`. See the README's deploy section.
-- **The challenge period is a deployment parameter.** `channel` takes `challenge_period_secs` at `initialize` and does not hard-code it. The deployed Testnet instance uses 86400 seconds. The contract rejects `0` with `InvalidChallengePeriod`. With `0`, `finalize_close` succeeds in the same ledger as `initiate_close`, so the payee gets no window to checkpoint a higher claim.
-- **Treasury threshold is fixed at initialization.** The Testnet instance is 2-of-3. Changing it means a new deployment.
+- **Deploy and setup are one transaction.** Each contract's `__constructor` takes its config as deploy arguments, so there is no front-runnable setup window. See the README's deploy section.
+- **The challenge period is a deployment parameter.** `channel` takes `challenge_period_secs` as a constructor argument and does not hard-code it. The deployed Testnet instance uses 86400 seconds. The contract rejects `0` with `InvalidChallengePeriod`. With `0`, `finalize_close` succeeds in the same ledger as `initiate_close`, so the payee gets no window to checkpoint a higher claim.
+- **Treasury threshold is set at deploy.** The Testnet instance is 2-of-3. `rotate_signers` can change the signer set and threshold with a quorum of the current signers.
 
 ## Design decisions
 

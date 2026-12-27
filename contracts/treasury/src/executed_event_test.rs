@@ -18,13 +18,11 @@ fn setup() -> (Env, TreasuryContractClient<'static>, Address, Address, Address, 
     let sac = env.register_stellar_asset_contract_v2(token_admin.clone());
     let token_addr = sac.address();
 
-    let contract_id = env.register(TreasuryContract, ());
-    let client = TreasuryContractClient::new(&env, &contract_id);
-
     let mut signers = Vec::new(&env);
     signers.push_back(signer_a.clone());
     signers.push_back(signer_b.clone());
-    client.initialize(&admin, &token_addr, &signers, &2u32);
+    let contract_id = env.register(TreasuryContract, (admin.clone(), token_addr.clone(), signers.clone(), 2u32));
+    let client = TreasuryContractClient::new(&env, &contract_id);
 
     // Fund the treasury so it can pay out.
     let asset_admin = StellarAssetClient::new(&env, &token_addr);

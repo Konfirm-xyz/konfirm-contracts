@@ -98,17 +98,14 @@ pub struct ComplianceContract;
 // requiring every legitimate address to be pre-enrolled.
 #[contractimpl]
 impl ComplianceContract {
-    /// One-time setup. Requires auth from `admin` and rejects a second call
-    /// with `AlreadyInitialized`; also seeds `Paused = false`.
-    pub fn initialize(env: Env, admin: Address) -> Result<(), ComplianceError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(ComplianceError::AlreadyInitialized);
-        }
-        admin.require_auth();
+    /// Constructor: runs exactly once, atomically inside the deploy
+    /// transaction, so there is no window in which anyone else can configure
+    /// a freshly deployed instance. Stores `admin` and seeds `Paused = false`.
+    /// The host never runs a constructor twice and rejects direct calls to it.
+    pub fn __constructor(env: Env, admin: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
         InitEvent { admin }.publish(&env);
-        Ok(())
     }
 
     /// Admin-only (auth via `require_admin`). Fails with `NotInitialized` if
@@ -250,9 +247,8 @@ mod test {
 
     fn setup(env: &Env) -> (ComplianceContractClient<'_>, Address) {
         let admin = Address::generate(env);
-        let contract_id = env.register(ComplianceContract, ());
+        let contract_id = env.register(ComplianceContract, (admin.clone(),));
         let client = ComplianceContractClient::new(env, &contract_id);
-        client.initialize(&admin);
         (client, admin)
     }
 
@@ -313,12 +309,26 @@ mod test {
     }
 
     #[test]
-    fn double_initialize_rejected() {
+    fn constructor_sets_state_and_cannot_be_rerun_or_bypassed() {
+        use soroban_sdk::{IntoVal, Symbol, Val};
         let env = Env::default();
         env.mock_all_auths();
         let (client, admin) = setup(&env);
-        let res = client.try_initialize(&admin);
-        assert_eq!(res, Err(Ok(ComplianceError::AlreadyInitialized)));
+        env.as_contract(&client.address, || {
+            let stored: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+            assert_eq!(stored, admin);
+        });
+        assert!(!client.is_paused());
+        let attacker = Address::generate(&env);
+        let args: soroban_sdk::Vec<Val> = (attacker.clone(),).into_val(&env);
+        for f in ["__constructor", "initialize"] {
+            let res = env.try_invoke_contract::<(), soroban_sdk::Error>(&client.address, &Symbol::new(&env, f), args.clone());
+            assert!(res.is_err(), "{f} must not be invocable");
+        }
+        env.as_contract(&client.address, || {
+            let stored: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+            assert_eq!(stored, admin);
+        });
     }
 
     #[test]

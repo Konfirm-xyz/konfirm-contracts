@@ -24,7 +24,7 @@ It requires pull requests with at least one approving review, requires the CI `t
 | `treasury` | 2-of-3 multisig settlement: propose → approve → execute |
 | `channel` | Escrow-backed payment channels with checkpointing, a configurable challenge period, and unilateral close |
 
-Every contract follows the same shape: an `initialize` entry point and a `pause`/`unpause` pair. Most mutations check the pause flag before touching state, but pause-gating is not uniform — `channel` deliberately exempts its checkpoint, hold/release, and close lifecycle from pause (see the `channel` section below).
+Every contract follows the same shape: a `__constructor` that runs once, atomically, at deploy time and a `pause`/`unpause` pair. Most mutations check the pause flag before touching state, but pause-gating is not uniform — `channel` deliberately exempts its checkpoint, hold/release, and close lifecycle from pause (see the `channel` section below).
 
 ### Upgradeability
 
@@ -34,7 +34,7 @@ All four contracts are **immutable by design**: none exposes `update_current_con
 
 | Function | Signature |
 |---|---|
-| `initialize` | `(admin: Address)` |
+| `__constructor` (deploy-time) | `(admin: Address)` |
 | `is_allowed` | `(addr: Address) -> bool` |
 | `block_address` / `allow_address` / `clear_address` | `(addr: Address)` |
 | `set_admin` | `(current_admin: Address, new_admin: Address)` — both must authorize; not pause-gated |
@@ -48,7 +48,7 @@ Default-allow: an address is permitted unless explicitly blocked. `clear_address
 
 | Function | Signature |
 |---|---|
-| `initialize` | `(admin: Address)` |
+| `__constructor` (deploy-time) | `(admin: Address)` |
 | `record_payment` | see `lib.rs` — writes a payment record |
 | `mark_refunded` | `(payment_id: u64)` — rejects a second refund on the same ID |
 | `get_payment` | `(payment_id: u64) -> PaymentRecord` |
@@ -59,7 +59,7 @@ Default-allow: an address is permitted unless explicitly blocked. `clear_address
 
 | Function | Signature |
 |---|---|
-| `initialize` | signer set + threshold |
+| `__constructor` (deploy-time) | `(admin, token, signers: Vec<Address>, threshold: u32)` |
 | `propose_settlement` | creates a pending settlement |
 | `approve_settlement` | `(signer: Address, settlement_id: u64)` — rejects non-signers and double-approval |
 | `execute_settlement` | `(caller: Address, settlement_id: u64)` — caller must be a signer; only once threshold is met; rejects double-execution |
@@ -74,7 +74,7 @@ Deployed with a 2-of-3 threshold (see [Deployed addresses](#deployed-addresses-t
 
 | Function | Signature |
 |---|---|
-| `initialize` | `(admin: Address, challenge_period_secs: u64)` — challenge period is a deployment-time parameter, not hardcoded |
+| `__constructor` (deploy-time) | `(admin: Address, challenge_period_secs: u64)` — challenge period is a deployment-time parameter, not hardcoded |
 | `open_channel` | opens an escrow-backed channel |
 | `top_up` | `(payer: Address, channel_id: u64, amount: i128)` |
 | `checkpoint` | signed state update; rejects stale nonces |
@@ -88,7 +88,7 @@ Deployed with a 2-of-3 threshold (see [Deployed addresses](#deployed-addresses-t
 
 Signed checkpoint messages are domain-separated with `DOMAIN_TAG = b"KONFIRM_CHAN_V1"` (15 bytes) prefixed onto the signing payload. The full payload is `DOMAIN_TAG || contract_address (56-byte strkey) || channel_id (u64 BE) || nonce (u64 BE) || cumulative_amount (i128 BE)` (see `claim_payload` in `contracts/channel/src/lib.rs`). Binding `env.current_contract_address()` into the payload means a signature is only ever valid for the exact deployed instance it was signed against — it cannot be replayed against a different deployment of the same contract source.
 
-The deployed instance uses `challenge_period_secs = 86400` (24 hours). Shorter/longer periods for lower/higher-value channels are a deployment decision, not a contract feature. The contract enforces one constraint only: the value must be greater than zero. `initialize` returns `InvalidChallengePeriod` for `0`. A zero period would let `finalize_close` succeed in the same ledger as `initiate_close`, which leaves the payee no window to checkpoint a higher claim.
+The deployed instance uses `challenge_period_secs = 86400` (24 hours). Shorter/longer periods for lower/higher-value channels are a deployment decision, not a contract feature. The contract enforces one constraint only: the value must be greater than zero. The constructor rejects `0` with `InvalidChallengePeriod`, aborting the deploy. A zero period would let `finalize_close` succeed in the same ledger as `initiate_close`, which leaves the payee no window to checkpoint a higher claim.
 
 **Intentionally unused by the current pilot:** `top_up`, `hold_channel`, and `release_hold` are not called by `konfirm-backend` or `konfirm-frontend` today — the pilot's happy path only needs `open_channel`/`checkpoint`/`initiate_close`/`finalize_close`/`get_channel_info`. They stay in the deployed contract as the on-chain surface for features that will need them: `top_up` when a channel must accept additional deposit capacity beyond its opening balance, and `hold_channel`/`release_hold` when dispute or hold semantics (freezing checkpointing without closing) land in the backend. Wire them up at that point rather than removing them now.
 
@@ -139,30 +139,41 @@ stellar contract build
 
 Current `stellar-cli` (27.x) bakes in the `wasm32v1-none` target for `contract build` and rejects a `--target` flag, so no target argument is needed.
 
-Deploy, then initialize. These contracts have **no constructor**: passing `-- --admin ...` at deploy time does not set them up. The `initialize` call is separate. The `channel` example:
+Deploy and configure in **one transaction**. Each contract sets itself up in a Soroban `__constructor` that the host runs atomically as part of the deploy, so there is no window between deploy and setup in which someone else could configure the instance (there is no `initialize` entry point any more). Constructor arguments go after `--` on `stellar contract deploy`. The `channel` example:
 
 ```bash
 stellar contract deploy \
   --wasm target/wasm32v1-none/release/konfirm_channel.wasm \
-  --source deployer --network testnet
-# -> prints the contract id, <CONTRACT_ID>
-
-stellar contract invoke --id <CONTRACT_ID> \
   --source deployer --network testnet \
-  -- initialize --admin <admin_address> --challenge_period_secs 86400
+  -- --admin <admin_address> --challenge_period_secs 86400
+# -> prints the contract id, <CONTRACT_ID>
 ```
 
-Each contract's `initialize` takes its own arguments: `compliance` and `payment` take `--admin`; `treasury` takes `--admin --token --signers --threshold`; `channel` takes `--admin --challenge_period_secs`. Calling it twice fails with `AlreadyInitialized`, which is the protection.
+Constructor arguments per contract: `compliance` and `payment` take `--admin`; `treasury` takes `--admin --token --signers --threshold`; `channel` takes `--admin --challenge_period_secs`. Invalid arguments (`threshold` of 0 or above the signer count, a duplicate signer, a zero challenge period) abort the deploy, so no misconfigured instance is ever created. The constructor cannot be called again after deploy.
 
-### `treasury` deploy + initialize
+### `treasury` deploy
 
-`treasury::initialize(env, admin: Address, token: Address, signers: Vec<Address>, threshold: u32)` takes a `Vec<Address>` for `signers`. The Stellar CLI parses that as a **JSON array of quoted addresses** — a bare space-separated list will not work:
+`treasury::__constructor(env, admin: Address, token: Address, signers: Vec<Address>, threshold: u32)` takes a `Vec<Address>` for `signers`. The Stellar CLI parses that as a **JSON array of quoted addresses** — a bare space-separated list will not work:
 
 ```bash
 stellar contract deploy \
   --wasm target/wasm32v1-none/release/konfirm_treasury.wasm \
-  --source deployer --network testnet
+  --source deployer --network testnet \
+  -- \
+  --admin <admin_address> \
+  --token <token_address> \
+  --signers '["G...signer1","G...signer2","G...signer3"]' \
+  --threshold 2
 # -> prints the contract id, <CONTRACT_ID>
+```
+
+Note the single quotes wrapping the JSON array (so the shell passes it through verbatim) and the double quotes around each `G...` address inside it. `--threshold` must be `<=` the number of signers; the deployed instance uses 3 signers with `--threshold 2`. `--token` is the SAC (Stellar Asset Contract) address of the settlement asset (testnet USDC above).
+
+After every deploy, follow [RUNBOOK.md](RUNBOOK.md) §4: read back the stored config and compare it with intent before recording the contract id anywhere.
+
+Settlements expire 24 hours (`MAX_PENDING_LIFETIME_SECS`, ledger time) after they are proposed: an expired settlement can no longer be approved or executed (`Expired`), and anyone may cancel it with `sweep_expired_settlement`. Re-propose instead.
+
+## Repo layout
 
 ```
 contracts/
@@ -172,6 +183,6 @@ contracts/
   channel/      escrow-backed payment channels
 artifacts/      local deployment output (gitignored — contains only public addresses, kept local to avoid churn on every redeploy).
                 NOT authoritative: it is never regenerated automatically and can go stale. The Deployed addresses table above is the source of truth;
-                scripts/check_deployed_addresses.py fails CI if any tracked file disagrees with it.
+                scripts/check_pub_fn_auth.py fails if any tracked file disagrees with it.
 scripts/        repo checks (pub fn auth, deployed-address consistency)
 ```

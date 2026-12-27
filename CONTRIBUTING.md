@@ -26,16 +26,11 @@ Tests run against an in-process Soroban environment, not a live RPC endpoint.
 
 Building the WASM artifacts, and the wasm target you need, are covered in the README's "Build & test" section.
 
-## Deploying: deploy, then initialize
+## Deploying: one transaction, constructor arguments after `--`
 
-These contracts have **no constructor**. Deploying a contract does not set it up. You must call `initialize` as a separate transaction afterwards. Passing `--admin` to `deploy` does nothing.
+Every contract is configured by a Soroban `__constructor` that the host runs atomically inside the deploy transaction. There is no separate `initialize` step, so nobody can configure a freshly deployed instance before you do. Pass the constructor arguments after `--` on `stellar contract deploy` (the README has `channel` and `treasury` examples). Invalid arguments abort the deploy. The constructor can never run again.
 
-1. Deploy the WASM. Note the contract ID it prints.
-2. Call `initialize` with that contract's arguments.
-
-Until step 2 runs, every admin call on the contract fails with `NotInitialized`. Calling `initialize` a second time fails with `AlreadyInitialized`, which is the protection against re-initialization. The README has a full `channel` example.
-
-This is easy to get wrong once. If a freshly deployed contract rejects every admin call, check that you ran `initialize` before debugging anything else.
+Do not reintroduce a public, unauthenticated setup function: any one-shot `initialize` that is a separate transaction from the deploy can be front-run.
 
 ## Authorization convention
 

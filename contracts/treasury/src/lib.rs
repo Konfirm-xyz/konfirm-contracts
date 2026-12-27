@@ -147,24 +147,21 @@ pub struct TreasuryContract;
 
 #[contractimpl]
 impl TreasuryContract {
-    /// One-time setup. Requires the admin's auth; not pause-gated. Stores the
+    /// Constructor: runs exactly once, atomically inside the deploy
+    /// transaction (no separate, front-runnable `initialize`). Stores the
     /// admin, the payout token, the signer set and the approval threshold —
     /// the number of distinct signer approvals a settlement needs before it
-    /// can execute. Fails with `AlreadyInitialized` on a second call,
-    /// `InvalidThreshold` unless `1 <= threshold <= signers.len()`, and
+    /// can execute. Aborts the deploy with `InvalidThreshold` unless `1 <= threshold <= signers.len()`, and
     /// `DuplicateSigner` if an address appears twice in `signers`. The
     /// contract holds no funds until it is funded separately;
     /// `execute_settlement` pays out of its balance.
-    pub fn initialize(
+    pub fn __constructor(
         env: Env,
         admin: Address,
         token: Address,
         signers: Vec<Address>,
         threshold: u32,
     ) -> Result<(), TreasuryError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(TreasuryError::AlreadyInitialized);
-        }
         if threshold == 0 || threshold > signers.len() {
             return Err(TreasuryError::InvalidThreshold);
         }
@@ -173,7 +170,6 @@ impl TreasuryContract {
                 return Err(TreasuryError::DuplicateSigner);
             }
         }
-        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::Paused, &false);
@@ -186,8 +182,8 @@ impl TreasuryContract {
 
     /// Admin-only. Sets the compliance contract consulted by
     /// `propose_settlement` and `execute_settlement` to reject blocked
-    /// addresses before funds move. Fails with `NotInitialized` before
-    /// `initialize`.
+    /// addresses before funds move. Fails with `NotInitialized` if no admin
+    /// is stored.
     pub fn set_compliance(env: Env, compliance: Address) -> Result<(), TreasuryError> {
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         Self::require_admin(&env)?;
@@ -271,7 +267,7 @@ impl TreasuryContract {
         Ok(())
     }
 
-    // Requires the stored admin's auth; `NotInitialized` before `initialize`.
+    // Requires the stored admin's auth; `NotInitialized` if no admin is stored.
     // Delegates to the shared `konfirm_common::require_admin` helper.
     fn require_admin(env: &Env) -> Result<(), TreasuryError> {
         require_admin(env, &DataKey::Admin)?;
@@ -618,9 +614,8 @@ mod test {
             Address::generate(env),
             Address::generate(env),
         ];
-        let contract_id = env.register(TreasuryContract, ());
+        let contract_id = env.register(TreasuryContract, (admin.clone(), token_id.clone(), signers.clone(), 2u32));
         let client = TreasuryContractClient::new(env, &contract_id);
-        client.initialize(&admin, &token_id, &signers, &2u32);
         // Fund the treasury itself so execute_settlement's real transfer has
         // something to pay out.
         token::StellarAssetClient::new(env, &token_id).mint(&contract_id, &100_000_0000i128);
@@ -628,16 +623,52 @@ mod test {
     }
 
     #[test]
-    fn zero_threshold_rejected_at_init() {
+    #[should_panic(expected = "Error(Contract, #11)")]
+    fn zero_threshold_rejected_at_construction() {
         let env = Env::default();
-        env.mock_all_auths();
         let admin = Address::generate(&env);
         let token = Address::generate(&env);
         let signers = vec![&env, Address::generate(&env)];
-        let contract_id = env.register(TreasuryContract, ());
-        let client = TreasuryContractClient::new(&env, &contract_id);
-        let res = client.try_initialize(&admin, &token, &signers, &0u32);
-        assert_eq!(res, Err(Ok(TreasuryError::InvalidThreshold)));
+        env.register(TreasuryContract, (admin, token, signers, 0u32));
+    }
+
+    #[test]
+    #[should_panic(expected = "Error(Contract, #12)")]
+    fn duplicate_signer_rejected_at_construction() {
+        let env = Env::default();
+        let admin = Address::generate(&env);
+        let token = Address::generate(&env);
+        let s = Address::generate(&env);
+        env.register(TreasuryContract, (admin, token, vec![&env, s.clone(), s], 1u32));
+    }
+
+    #[test]
+    fn constructor_sets_state_and_cannot_be_rerun_or_bypassed() {
+        use soroban_sdk::{IntoVal, Symbol, Val};
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, signers, token_id) = setup(&env);
+        env.as_contract(&client.address, || {
+            let st = env.storage().instance();
+            assert_eq!(st.get::<_, Address>(&DataKey::Admin).unwrap(), admin);
+            assert_eq!(st.get::<_, Address>(&DataKey::Token).unwrap(), token_id);
+            assert_eq!(st.get::<_, Vec<Address>>(&DataKey::Signers).unwrap(), signers);
+            assert_eq!(st.get::<_, u32>(&DataKey::Threshold).unwrap(), 2u32);
+            assert_eq!(st.get::<_, u64>(&DataKey::NextId).unwrap(), 1u64);
+        });
+        // Front-run attempt from CONTRACTS-03: an attacker tries to install
+        // itself as admin and 1-of-1 signer. Neither entry point exists.
+        let attacker = Address::generate(&env);
+        let args: soroban_sdk::Vec<Val> =
+            (attacker.clone(), attacker.clone(), vec![&env, attacker.clone()], 1u32).into_val(&env);
+        for f in ["__constructor", "initialize"] {
+            let res = env.try_invoke_contract::<(), soroban_sdk::Error>(&client.address, &Symbol::new(&env, f), args.clone());
+            assert!(res.is_err(), "{f} must not be invocable");
+        }
+        env.as_contract(&client.address, || {
+            assert_eq!(env.storage().instance().get::<_, Address>(&DataKey::Admin).unwrap(), admin);
+            assert_eq!(env.storage().instance().get::<_, u32>(&DataKey::Threshold).unwrap(), 2u32);
+        });
     }
 
     #[test]
@@ -677,9 +708,8 @@ mod test {
             Address::generate(&env),
             Address::generate(&env),
         ];
-        let contract_id = env.register(TreasuryContract, ());
+        let contract_id = env.register(TreasuryContract, (admin.clone(), token_id.clone(), signers.clone(), 2u32));
         let client = TreasuryContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &token_id, &signers, &2u32);
         // Deliberately NOT funded — this is the one test in this module
         // that doesn't use setup()'s generous mint, specifically to prove
         // an underfunded treasury can't silently mark a settlement
@@ -913,9 +943,8 @@ mod expiry_test {
         let sac = env.register_stellar_asset_contract_v2(Address::generate(env));
         let token_id = sac.address();
         let signers = vec![env, Address::generate(env), Address::generate(env), Address::generate(env)];
-        let id = env.register(TreasuryContract, ());
+        let id = env.register(TreasuryContract, (admin.clone(), token_id.clone(), signers.clone(), 2u32));
         let c = TreasuryContractClient::new(env, &id);
-        c.initialize(&admin, &token_id, &signers, &2u32);
         token::StellarAssetClient::new(env, &token_id).mint(&id, &100_000_0000i128);
         (c, signers, token_id)
     }

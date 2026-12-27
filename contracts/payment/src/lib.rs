@@ -13,7 +13,7 @@ const TTL_THRESHOLD: u32 = 100;
 const TTL_EXTEND_TO: u32 = 5_000_000;
 
 // Minimal cross-contract client for the compliance contract's `is_allowed`.
-// The compliance contract address is supplied by the admin at initialize time
+// The compliance contract address is supplied by the admin via `set_compliance`
 // so this contract can consult the blocklist before recording a payment.
 #[contractclient(name = "ComplianceClient")]
 pub trait ComplianceInterface {
@@ -131,24 +131,19 @@ pub struct PaymentContract;
 
 #[contractimpl]
 impl PaymentContract {
-    /// One-time setup. Sets the admin, starts unpaused, and sets the first
-    /// payment id to 1. Requires the admin's auth; not pause-gated (there is
-    /// no pause state yet). Fails with `AlreadyInitialized` on a second call.
-    /// See `docs/ERRORS.md`.
-    pub fn initialize(env: Env, admin: Address) -> Result<(), PaymentError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(PaymentError::AlreadyInitialized);
-        }
-        admin.require_auth();
+    /// Constructor: runs exactly once, atomically inside the deploy
+    /// transaction, so no one can configure a freshly deployed instance
+    /// before its deployer. Sets the admin, starts unpaused, and sets the
+    /// first payment id to 1. The host rejects any later call to it.
+    pub fn __constructor(env: Env, admin: Address) {
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
         env.storage().instance().set(&DataKey::NextId, &1u64);
-        InitEvent { admin: admin.clone() }.publish(&env);
-        Ok(())
+        InitEvent { admin }.publish(&env);
     }
 
     /// Admin-only. Points this contract at the compliance contract consulted
-    /// by `record_payment`. Fails with `NotInitialized` before `initialize`.
+    /// by `record_payment`. Fails with `NotInitialized` if no admin is stored.
     pub fn set_compliance(env: Env, compliance: Address) -> Result<(), PaymentError> {
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         Self::require_admin(&env)?;
@@ -157,7 +152,7 @@ impl PaymentContract {
         Ok(())
     }
 
-    // Requires the stored admin's auth; `NotInitialized` before `initialize`.
+    // Requires the stored admin's auth; `NotInitialized` if no admin is stored.
     fn require_admin(env: &Env) -> Result<Address, PaymentError> {
         let admin: Address = env
             .storage()
@@ -415,10 +410,32 @@ mod test {
 
     fn setup(env: &Env) -> (PaymentContractClient<'_>, Address) {
         let admin = Address::generate(env);
-        let contract_id = env.register(PaymentContract, ());
+        let contract_id = env.register(PaymentContract, (admin.clone(),));
         let client = PaymentContractClient::new(env, &contract_id);
-        client.initialize(&admin);
         (client, admin)
+    }
+
+    #[test]
+    fn constructor_sets_state_and_cannot_be_rerun_or_bypassed() {
+        use soroban_sdk::{Symbol, Val};
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin) = setup(&env);
+        env.as_contract(&client.address, || {
+            let st = env.storage().instance();
+            assert_eq!(st.get::<_, Address>(&DataKey::Admin).unwrap(), admin);
+            assert_eq!(st.get::<_, u64>(&DataKey::NextId).unwrap(), 1u64);
+        });
+        assert!(!client.is_paused());
+        let attacker = Address::generate(&env);
+        let args: soroban_sdk::Vec<Val> = (attacker.clone(),).into_val(&env);
+        for f in ["__constructor", "initialize"] {
+            let res = env.try_invoke_contract::<(), soroban_sdk::Error>(&client.address, &Symbol::new(&env, f), args.clone());
+            assert!(res.is_err(), "{f} must not be invocable");
+        }
+        env.as_contract(&client.address, || {
+            assert_eq!(env.storage().instance().get::<_, Address>(&DataKey::Admin).unwrap(), admin);
+        });
     }
 
     #[test]

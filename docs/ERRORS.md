@@ -15,7 +15,7 @@ is a manual review responsibility until such a check is written.
 
 | Code | Variant | Meaning |
 | ---- | ------- | ------- |
-| 1 | `AlreadyInitialized` | `initialize` was called more than once. |
+| 1 | `AlreadyInitialized` | Never returned since setup moved into `__constructor` (the host runs it once). Code 1 stays reserved for ABI stability. |
 | 2 | `NotInitialized` | The contract has not been initialized yet. |
 | 3 | `Unauthorized` | Caller is not the admin/owner for this operation. |
 | 4 | `Paused` | The contract is paused; mutating calls are rejected. |
@@ -31,7 +31,7 @@ is a manual review responsibility until such a check is written.
 
 | Code | Variant | Meaning |
 | ---- | ------- | ------- |
-| 1 | `AlreadyInitialized` | `initialize` was called more than once. |
+| 1 | `AlreadyInitialized` | Never returned since setup moved into `__constructor` (the host runs it once). Code 1 stays reserved for ABI stability. |
 | 2 | `NotInitialized` | The contract has not been initialized yet. |
 | 3 | `Unauthorized` | Caller is not the admin/owner for this operation. |
 | 4 | `Paused` | The contract is paused; mutating calls are rejected. |
@@ -41,8 +41,8 @@ is a manual review responsibility until such a check is written.
 | 8 | `AlreadyApproved` | This signer has already approved the settlement. |
 | 9 | `ThresholdNotMet` | `execute_settlement` called before the settlement reached its approval threshold. |
 | 10 | `NotPending` | `approve_settlement`, `execute_settlement`, or `sweep_expired_settlement` called on a settlement that is not `Pending`. |
-| 11 | `InvalidThreshold` | `initialize` called with a threshold of `0` or greater than the number of signers. |
-| 12 | `DuplicateSigner` | `initialize` was given the same signer address twice. |
+| 11 | `InvalidThreshold` | `__constructor` (deploy) called with a threshold of `0` or greater than the number of signers. |
+| 12 | `DuplicateSigner` | `__constructor` (deploy) or `rotate_signers` was given the same signer address twice. |
 | 13 | `NotExpired` | `sweep_expired_settlement` called before the settlement outlived `MAX_PENDING_LIFETIME_SECS` (86 400 s = 24 h of ledger time after `proposed_at`). |
 | 14 | `ComplianceBlocked` | `propose_settlement` or `execute_settlement` rejected because the configured compliance contract reports the merchant as blocked. |
 | 15 | `Expired` | `approve_settlement` or `execute_settlement` called at or after `proposed_at + MAX_PENDING_LIFETIME_SECS`. The settlement can only be swept; re-propose it. |
@@ -51,8 +51,8 @@ is a manual review responsibility until such a check is written.
 
 | Code | Variant | Trigger |
 |---|---|---|
-| 1 | `AlreadyInitialized` | `initialize` called after the contract was already set up. |
-| 2 | `NotInitialized` | A call that needs stored config (admin, challenge period) made before `initialize`. |
+| 1 | `AlreadyInitialized` | Never returned since setup moved into `__constructor` (the host runs it once). Code 1 stays reserved for ABI stability. |
+| 2 | `NotInitialized` | A call that needs stored config (admin, challenge period) on an instance with no stored config (unreachable after a successful deploy). |
 | 3 | `Unauthorized` | `top_up` by someone other than the channel's payer, or `initiate_close` by someone other than the payer or payee. |
 | 4 | `Paused` | `open_channel` or `top_up` while paused. `checkpoint`, `initiate_close` and `finalize_close` are never blocked by pause. |
 | 5 | `NotFound` | Any call with a channel id that does not exist. |
@@ -65,14 +65,14 @@ is a manual review responsibility until such a check is written.
 | 12 | `ZeroDeposit` | `open_channel` or `top_up` with an amount `<= 0`. |
 | 13 | `TokenNotAllowed` | `open_channel` with a token that is not on the admin's allowlist (`set_token_allowed`). |
 | 14 | `TooManyOpenChannels` | `open_channel` would put the payer over `MAX_OPEN_CHANNELS_PER_PAYER` still-open channels. |
-| 15 | `InvalidChallengePeriod` | `initialize` called with `challenge_period_secs == 0`. |
+| 15 | `InvalidChallengePeriod` | `__constructor` (deploy) called with `challenge_period_secs == 0`; the deploy aborts. |
 | 16 | `DepositOverflow` | `top_up` would overflow the channel's `i128` deposited total. |
 
 ## compliance (`contracts/compliance`)
 
 | Code | Variant | Meaning |
 | ---- | ------- | ------- |
-| 1 | `AlreadyInitialized` | `initialize` was called more than once. |
+| 1 | `AlreadyInitialized` | Never returned since setup moved into `__constructor` (the host runs it once). Code 1 stays reserved for ABI stability. |
 | 2 | `NotInitialized` | The contract has not been initialized yet. |
 | 3 | `Unauthorized` | `set_admin` called with a `current_admin` that does not match the stored admin. |
 | 4 | `Paused` | The contract is paused; `block_address`, `allow_address` and `clear_address` are rejected. |

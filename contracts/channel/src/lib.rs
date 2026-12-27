@@ -181,10 +181,11 @@ pub struct ChannelContract;
 
 #[contractimpl]
 impl ChannelContract {
-    pub fn initialize(env: Env, admin: Address, challenge_period_secs: u64) -> Result<(), ChannelError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(ChannelError::AlreadyInitialized);
-        }
+    /// Constructor: runs exactly once, atomically inside the deploy
+    /// transaction (no separate, front-runnable `initialize`). Stores the
+    /// admin and the challenge period; aborts the deploy with
+    /// `InvalidChallengePeriod` for a zero period.
+    pub fn __constructor(env: Env, admin: Address, challenge_period_secs: u64) -> Result<(), ChannelError> {
         // A zero period makes finalize_close succeed in the same ledger as
         // initiate_close: `timestamp() < closing_at + 0` is false the moment
         // closing_at is set. The period is frozen for the life of the instance,
@@ -192,7 +193,6 @@ impl ChannelContract {
         if challenge_period_secs == 0 {
             return Err(ChannelError::InvalidChallengePeriod);
         }
-        admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Paused, &false);
         env.storage().instance().set(&DataKey::ChallengePeriod, &challenge_period_secs);
@@ -577,9 +577,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
 
         // In production the payer's real Ed25519 keypair signs off-chain; the
@@ -609,9 +608,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -634,9 +632,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 3_600u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &3_600u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -678,9 +675,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 3_600u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &3_600u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -702,20 +698,37 @@ mod test {
     }
 
     #[test]
-    fn initialize_rejects_zero_challenge_period() {
+    #[should_panic(expected = "Error(Contract, #15)")]
+    fn constructor_rejects_zero_challenge_period() {
+        // A failing constructor aborts the deploy itself: no instance exists.
+        let env = Env::default();
+        let admin = Address::generate(&env);
+        env.register(ChannelContract, (admin, 0u64));
+    }
+
+    #[test]
+    fn constructor_sets_state_and_cannot_be_rerun_or_bypassed() {
+        use soroban_sdk::{IntoVal, Symbol, Val};
         let env = Env::default();
         env.mock_all_auths();
         let admin = Address::generate(&env);
-
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 3_600u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-
-        let res = client.try_initialize(&admin, &0u64);
-        assert_eq!(res, Err(Ok(ChannelError::InvalidChallengePeriod)));
-
-        // The rejection happens before any write, so the contract is still
-        // uninitialized and a later call with a valid period succeeds.
-        client.initialize(&admin, &3_600u64);
+        // Constructor args are in effect: the admin can act, the period is stored.
+        client.pause();
+        assert!(client.is_paused());
+        env.as_contract(&contract_id, || {
+            let p: u64 = env.storage().instance().get(&DataKey::ChallengePeriod).unwrap();
+            assert_eq!(p, 3_600u64);
+        });
+        // Nobody can re-run setup: the constructor is not callable after
+        // deploy and the old `initialize` entry point no longer exists.
+        let attacker = Address::generate(&env);
+        let args: soroban_sdk::Vec<Val> = (attacker.clone(), 1u64).into_val(&env);
+        for f in ["__constructor", "initialize"] {
+            let res = env.try_invoke_contract::<(), soroban_sdk::Error>(&contract_id, &Symbol::new(&env, f), args.clone());
+            assert!(res.is_err(), "{f} must not be invocable");
+        }
     }
 
     #[test]
@@ -731,11 +744,10 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 1u64));
         let client = ChannelContractClient::new(&env, &contract_id);
 
         // 1 is the shortest period the contract accepts after this change.
-        client.initialize(&admin, &1u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -765,9 +777,8 @@ mod test {
         let payee = Address::generate(&env);
         token::StellarAssetClient::new(&env, &token_id).mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -790,9 +801,8 @@ mod test {
         let payee = Address::generate(&env);
         token::StellarAssetClient::new(&env, &token_id).mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -821,9 +831,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
 
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
@@ -868,9 +877,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 3_600u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &3_600u64);
         client.set_token_allowed(&token_id, &true);
 
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
@@ -924,9 +932,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
 
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
@@ -958,9 +965,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -1008,9 +1014,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -1034,9 +1039,8 @@ mod test {
         let payer = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
 
@@ -1063,9 +1067,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
 
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
@@ -1109,9 +1112,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -1142,9 +1144,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -1170,9 +1171,8 @@ mod test {
         let outsider = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &500_0000i128, &None);
@@ -1198,9 +1198,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 3_600u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &3_600u64);
         client.set_token_allowed(&token_id, &true);
 
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
@@ -1240,9 +1239,8 @@ mod test {
         env.mock_all_auths();
         let admin = Address::generate(&env);
         let new_admin = Address::generate(&env);
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
 
         client.set_admin(&admin, &new_admin);
 
@@ -1271,9 +1269,8 @@ mod test {
         // unit away from overflowing i128.
         token_admin_client.mint(&payer, &i128::MAX);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
         let id = client.open_channel(&payer, &payee, &token_id, &payer_pubkey, &i128::MAX, &None);
@@ -1306,9 +1303,8 @@ mod test {
         let payee = Address::generate(&env);
         token_admin_client.mint(&payer, &1_000_000_0000i128);
 
-        let contract_id = env.register(ChannelContract, ());
+        let contract_id = env.register(ChannelContract, (admin.clone(), 86_400u64));
         let client = ChannelContractClient::new(&env, &contract_id);
-        client.initialize(&admin, &86_400u64);
         client.set_token_allowed(&token_id, &true);
         let payer_pubkey = BytesN::from_array(&env, &[9u8; 32]);
 
