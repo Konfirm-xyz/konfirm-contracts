@@ -73,6 +73,23 @@ jobs:
             stellar contract build --manifest-path "contracts/$contract/Cargo.toml"
           done
 
+  # Every non-test pub fn must call require_auth/require_signer/require_admin
+  # or carry a `/// Permissionless` doc line, and no tracked file may pin a
+  # contract ID missing from README's deployed-addresses table. This step was
+  # dropped from CI by an earlier unreviewed merge; restored here together
+  # with the script's self-test so a silently broken check fails loudly.
+  pub-fn-auth:
+    name: Pub fn authorization check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Self-test the checker
+        run: python3 scripts/test_check_pub_fn_auth.py
+      - name: Check pub fn authorization and deployed addresses
+        run: python3 scripts/check_pub_fn_auth.py
+
   audit:
     name: Security audit
     runs-on: ubuntu-latest
