@@ -6,9 +6,14 @@ use soroban_sdk::{contract, contractclient, contracterror, contractevent, contra
 const TTL_THRESHOLD: u32 = 100;
 const TTL_EXTEND_TO: u32 = 5_000_000;
 
-/// Maximum lifetime (in ledgers) a settlement may stay `Pending` before it
-/// becomes eligible for permissionless cleanup via `sweep_expired_settlement`.
-const MAX_PENDING_LIFETIME: u64 = 17_280; // ~1 day at 5s/ledger
+/// Maximum lifetime, in SECONDS of ledger time (`env.ledger().timestamp()`),
+/// that a settlement may stay `Pending`. From `proposed_at +
+/// MAX_PENDING_LIFETIME_SECS` onward the settlement is expired: it can no
+/// longer be approved or executed, and anyone may cancel it via
+/// `sweep_expired_settlement`. 24 hours: long enough for a same-day 2-of-3
+/// review, short enough that a stale proposal cannot be paid out later.
+/// Signers who miss the window re-propose.
+const MAX_PENDING_LIFETIME_SECS: u64 = 24 * 60 * 60;
 
 // Minimal cross-contract client for the compliance contract's `is_allowed`.
 // The compliance contract address is supplied by the admin at
@@ -124,6 +129,8 @@ pub enum TreasuryError {
     DuplicateSigner = 12,
     NotExpired = 13,
     ComplianceBlocked = 14,
+    /// The settlement outlived `MAX_PENDING_LIFETIME_SECS`; re-propose it.
+    Expired = 15,
 }
 
 impl From<CommonError> for TreasuryError {
@@ -283,6 +290,12 @@ impl TreasuryContract {
         Ok(())
     }
 
+    // A Pending settlement is expired from `proposed_at + MAX_PENDING_LIFETIME_SECS`
+    // (inclusive) onward. Single source of truth for approve/execute/sweep.
+    fn is_expired(env: &Env, settlement: &Settlement) -> bool {
+        env.ledger().timestamp() >= settlement.proposed_at.saturating_add(MAX_PENDING_LIFETIME_SECS)
+    }
+
     // Persists a Settlement and bumps its persistent-entry TTL, mirroring
     // `channel::save_channel`. Every Settlement write must go through here so
     // a settlement that sits `Pending` through a slow multisig review is never
@@ -309,7 +322,8 @@ impl TreasuryContract {
         token::Client::new(env, &token).balance(&env.current_contract_address())
     }
 
-    // Sum of `amount` across every still-`Pending` settlement. These have
+    // Sum of `amount` across every still-`Pending`, unexpired settlement
+    // (an expired one can no longer execute, so it has no claim). These have
     // first claim on the treasury balance ahead of any newly-approved
     // settlement, so signers should treat this as committed funds.
     fn pending_committed(env: &Env) -> i128 {
@@ -322,7 +336,7 @@ impl TreasuryContract {
                 .persistent()
                 .get::<DataKey, Settlement>(&DataKey::Settlement(id))
             {
-                if settlement.status == SettlementStatus::Pending {
+                if settlement.status == SettlementStatus::Pending && !Self::is_expired(env, &settlement) {
                     total += settlement.amount;
                 }
             }
@@ -378,7 +392,8 @@ impl TreasuryContract {
     /// (`AlreadyApproved`), so the approval count is the number of distinct
     /// signers. Reaching the threshold does not execute the settlement; that
     /// takes a separate `execute_settlement` call. Fails with `NotSigner`,
-    /// `NotFound`, `NotPending`, and `Paused` while paused.
+    /// `NotFound`, `NotPending`, `Expired` once the settlement has outlived
+    /// `MAX_PENDING_LIFETIME_SECS`, and `Paused` while paused.
     pub fn approve_settlement(env: Env, signer: Address, settlement_id: u64) -> Result<(), TreasuryError> {
         env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         Self::require_signer(&env, &signer)?;
@@ -392,6 +407,9 @@ impl TreasuryContract {
         if settlement.status != SettlementStatus::Pending {
             return Err(TreasuryError::NotPending);
         }
+        if Self::is_expired(&env, &settlement) {
+            return Err(TreasuryError::Expired);
+        }
         if settlement.approvals.contains(&signer) {
             return Err(TreasuryError::AlreadyApproved);
         }
@@ -404,7 +422,7 @@ impl TreasuryContract {
     }
 
     /// Permissionless. Read-only view. Returns the treasury's current token
-    /// balance minus the sum of `amount` across every still-`Pending` settlement. This is the
+    /// balance minus the sum of `amount` across every still-`Pending`, unexpired settlement. This is the
     /// balance available to a newly-approved settlement after already-pending
     /// settlements' first claim. A negative result means the treasury is
     /// over-committed: some pending settlements cannot be paid in full even
@@ -415,7 +433,7 @@ impl TreasuryContract {
     }
 
     /// Permissionless. Read-only view. Returns the total amount committed to
-    /// still-`Pending` settlements (their first claim on the treasury balance).
+    /// still-`Pending`, unexpired settlements (their first claim on the treasury balance).
     pub fn committed_balance(env: Env) -> i128 {
         Self::pending_committed(&env)
     }
@@ -423,7 +441,7 @@ impl TreasuryContract {
     /// Permissionless. Read-only view. Reports whether `settlement_id` is
     /// currently payable in full given the treasury balance and the first
     /// claim of all *other* still-`Pending` settlements. Returns `false` for
-    /// a missing or non-`Pending` settlement. This is a proactive signal:
+    /// a missing, non-`Pending` or expired settlement. This is a proactive signal:
     /// `execute_settlement` traps rather than falsely succeeding when a
     /// settlement is underfunded, so callers should consult this before
     /// relying on a settlement being payable.
@@ -436,7 +454,7 @@ impl TreasuryContract {
             Some(s) => s,
             None => return false,
         };
-        if settlement.status != SettlementStatus::Pending {
+        if settlement.status != SettlementStatus::Pending || Self::is_expired(&env, &settlement) {
             return false;
         }
         let others = Self::pending_committed(&env) - settlement.amount;
@@ -449,7 +467,8 @@ impl TreasuryContract {
     /// Transfers `amount` of the payout token from the treasury to the
     /// merchant, then marks the settlement `Executed`. If the transfer traps,
     /// the whole call reverts and the settlement stays `Pending`. Also fails
-    /// with `NotSigner`, `NotFound`, `NotPending`, `ComplianceBlocked` if the
+    /// with `NotSigner`, `NotFound`, `NotPending`, `Expired` once the
+    /// settlement has outlived `MAX_PENDING_LIFETIME_SECS`, `ComplianceBlocked` if the
     /// merchant is blocked by the configured compliance contract, and `Paused`
     /// while paused.
     pub fn execute_settlement(env: Env, caller: Address, settlement_id: u64) -> Result<(), TreasuryError> {
@@ -464,6 +483,9 @@ impl TreasuryContract {
             .ok_or(TreasuryError::NotFound)?;
         if settlement.status != SettlementStatus::Pending {
             return Err(TreasuryError::NotPending);
+        }
+        if Self::is_expired(&env, &settlement) {
+            return Err(TreasuryError::Expired);
         }
         let threshold: u32 = env
             .storage()
@@ -512,7 +534,7 @@ impl TreasuryContract {
     }
 
     /// Permissionless. Transitions a `Pending` settlement that has outlived
-    /// `MAX_PENDING_LIFETIME` to `Cancelled`, mirroring `channel`'s
+    /// `MAX_PENDING_LIFETIME_SECS` to `Cancelled`, mirroring `channel`'s
     /// `finalize_close` cleanup pattern. Anyone may call this; no auth is
     /// required. Fails with `NotFound`, `NotPending` if the settlement is not
     /// `Pending`, and `NotExpired` if it is still within its lifetime.
@@ -527,8 +549,7 @@ impl TreasuryContract {
         if settlement.status != SettlementStatus::Pending {
             return Err(TreasuryError::NotPending);
         }
-        let now = env.ledger().timestamp();
-        if now < settlement.proposed_at.saturating_add(MAX_PENDING_LIFETIME) {
+        if !Self::is_expired(&env, &settlement) {
             return Err(TreasuryError::NotExpired);
         }
 
@@ -837,7 +858,7 @@ mod test {
         let id = client.propose_settlement(&signers.get(0).unwrap(), &merchant, &1_000_0000i128);
 
         // Not expired yet: rejected one unit before the boundary.
-        env.ledger().with_mut(|l| l.timestamp += MAX_PENDING_LIFETIME - 1);
+        env.ledger().with_mut(|l| l.timestamp += MAX_PENDING_LIFETIME_SECS - 1);
         let res = client.try_sweep_expired_settlement(&id);
         assert_eq!(res, Err(Ok(TreasuryError::NotExpired)));
         assert_eq!(client.get_settlement(&id).status, SettlementStatus::Pending);
@@ -871,10 +892,139 @@ mod test {
         client.approve_settlement(&signers.get(1).unwrap(), &id);
         client.execute_settlement(&signers.get(0).unwrap(), &id);
 
-        env.ledger().with_mut(|l| l.timestamp += MAX_PENDING_LIFETIME + 1);
+        env.ledger().with_mut(|l| l.timestamp += MAX_PENDING_LIFETIME_SECS + 1);
         let res = client.try_sweep_expired_settlement(&id);
         assert_eq!(res, Err(Ok(TreasuryError::NotPending)));
         assert_eq!(client.get_settlement(&id).status, SettlementStatus::Executed);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::inconsistent_digit_grouping)]
+mod expiry_test {
+    // Regression tests for settlement expiry (lifetime in seconds; approve and
+    // execute reject expired settlements) plus the multisig invariants
+    // re-checked during the 2026-12 audit.
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger};
+
+    fn setup(env: &Env) -> (TreasuryContractClient<'_>, Vec<Address>, Address) {
+        let admin = Address::generate(env);
+        let sac = env.register_stellar_asset_contract_v2(Address::generate(env));
+        let token_id = sac.address();
+        let signers = vec![env, Address::generate(env), Address::generate(env), Address::generate(env)];
+        let id = env.register(TreasuryContract, ());
+        let c = TreasuryContractClient::new(env, &id);
+        c.initialize(&admin, &token_id, &signers, &2u32);
+        token::StellarAssetClient::new(env, &token_id).mint(&id, &100_000_0000i128);
+        (c, signers, token_id)
+    }
+
+    fn advance(env: &Env, secs: u64) {
+        env.ledger().with_mut(|l| l.timestamp += secs);
+    }
+
+    #[test]
+    fn lifetime_is_24_hours_in_seconds() {
+        assert_eq!(MAX_PENDING_LIFETIME_SECS, 86_400);
+    }
+
+    #[test]
+    fn nobody_can_sweep_a_settlement_after_only_4_8_hours() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, _token) = setup(&env);
+        let m = Address::generate(&env);
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        advance(&env, 17_280);
+        env.set_auths(&[]);
+        assert_eq!(c.try_sweep_expired_settlement(&id), Err(Ok(TreasuryError::NotExpired)));
+        assert_eq!(c.get_settlement(&id).status, SettlementStatus::Pending);
+    }
+
+    #[test]
+    fn sweep_is_permissionless_once_the_lifetime_has_elapsed() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, _token) = setup(&env);
+        let m = Address::generate(&env);
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        advance(&env, MAX_PENDING_LIFETIME_SECS);
+        env.set_auths(&[]);
+        c.sweep_expired_settlement(&id);
+        assert_eq!(c.get_settlement(&id).status, SettlementStatus::Cancelled);
+    }
+
+    #[test]
+    fn expired_settlement_cannot_be_approved_or_executed() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, _token) = setup(&env);
+        let m = Address::generate(&env);
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        advance(&env, 365 * 86_400);
+        assert_eq!(c.try_approve_settlement(&s.get(1).unwrap(), &id), Err(Ok(TreasuryError::Expired)));
+        assert_eq!(c.try_execute_settlement(&s.get(2).unwrap(), &id), Err(Ok(TreasuryError::Expired)));
+        assert_eq!(c.get_settlement(&id).status, SettlementStatus::Pending);
+        assert!(!c.is_settlement_payable(&id));
+        assert_eq!(c.committed_balance(), 0);
+    }
+
+    #[test]
+    fn fully_approved_settlement_cannot_execute_after_expiry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, token) = setup(&env);
+        let m = Address::generate(&env);
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        c.approve_settlement(&s.get(1).unwrap(), &id);
+        advance(&env, MAX_PENDING_LIFETIME_SECS);
+        assert_eq!(c.try_execute_settlement(&s.get(2).unwrap(), &id), Err(Ok(TreasuryError::Expired)));
+        assert_eq!(token::TokenClient::new(&env, &token).balance(&m), 0);
+    }
+
+    #[test]
+    fn approve_and_execute_succeed_one_second_before_expiry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, _token) = setup(&env);
+        let m = Address::generate(&env);
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        advance(&env, MAX_PENDING_LIFETIME_SECS - 1);
+        c.approve_settlement(&s.get(1).unwrap(), &id);
+        c.execute_settlement(&s.get(2).unwrap(), &id);
+        assert_eq!(c.get_settlement(&id).status, SettlementStatus::Executed);
+    }
+
+    #[test]
+    fn multisig_core_invariants_hold() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, _token) = setup(&env);
+        let m = Address::generate(&env);
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        assert_eq!(c.try_execute_settlement(&s.get(0).unwrap(), &id), Err(Ok(TreasuryError::ThresholdNotMet)));
+        assert_eq!(c.try_approve_settlement(&s.get(0).unwrap(), &id), Err(Ok(TreasuryError::AlreadyApproved)));
+        let outsider = Address::generate(&env);
+        assert_eq!(c.try_approve_settlement(&outsider, &id), Err(Ok(TreasuryError::NotSigner)));
+        assert_eq!(c.try_execute_settlement(&outsider, &id), Err(Ok(TreasuryError::NotSigner)));
+        c.approve_settlement(&s.get(1).unwrap(), &id);
+        c.execute_settlement(&s.get(2).unwrap(), &id);
+        assert_eq!(c.try_execute_settlement(&s.get(2).unwrap(), &id), Err(Ok(TreasuryError::NotPending)));
+    }
+
+    #[test]
+    fn execute_requires_real_caller_auth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (c, s, _token) = setup(&env);
+        let m = Address::generate(&env);
+        let id = c.propose_settlement(&s.get(0).unwrap(), &m, &1_000i128);
+        c.approve_settlement(&s.get(1).unwrap(), &id);
+        env.set_auths(&[]);
+        assert!(c.try_execute_settlement(&s.get(0).unwrap(), &id).is_err());
+        env.mock_all_auths();
+        assert_eq!(c.get_settlement(&id).status, SettlementStatus::Pending);
     }
 }
 

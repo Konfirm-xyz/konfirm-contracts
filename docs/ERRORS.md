@@ -43,8 +43,9 @@ is a manual review responsibility until such a check is written.
 | 10 | `NotPending` | `approve_settlement`, `execute_settlement`, or `sweep_expired_settlement` called on a settlement that is not `Pending`. |
 | 11 | `InvalidThreshold` | `initialize` called with a threshold of `0` or greater than the number of signers. |
 | 12 | `DuplicateSigner` | `initialize` was given the same signer address twice. |
-| 13 | `NotExpired` | `sweep_expired_settlement` called before the settlement outlived `MAX_PENDING_LIFETIME`. |
+| 13 | `NotExpired` | `sweep_expired_settlement` called before the settlement outlived `MAX_PENDING_LIFETIME_SECS` (86 400 s = 24 h of ledger time after `proposed_at`). |
 | 14 | `ComplianceBlocked` | `propose_settlement` or `execute_settlement` rejected because the configured compliance contract reports the merchant as blocked. |
+| 15 | `Expired` | `approve_settlement` or `execute_settlement` called at or after `proposed_at + MAX_PENDING_LIFETIME_SECS`. The settlement can only be swept; re-propose it. |
 
 ## channel (`contracts/channel`)
 
