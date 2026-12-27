@@ -51,6 +51,10 @@ mod test {
 }
 """
 
+LIB_CFG_TEST_ABOVE_IMPL = LIB_OK.replace(
+    "#![no_std]\n", "#![no_std]\n#[cfg(test)]\nextern crate std;\n"
+).replace("    /// Permissionless. Read-only.\n    pub fn is_paused", "    pub fn is_paused")
+
 LIB_UNGATED = LIB_OK.replace(
     "    /// Permissionless. Read-only.\n    pub fn is_paused",
     "    pub fn is_paused",
@@ -84,6 +88,7 @@ def main():
     cases = [
         ("clean fixture passes (constructor, test mocks, snapshots exempt)", run_fixture(LIB_OK), 0, None),
         ("ungated pub fn fails", run_fixture(LIB_UNGATED), 1, "pub fn is_paused"),
+        ("ungated pub fn below a non-module #[cfg(test)] still fails", run_fixture(LIB_CFG_TEST_ABOVE_IMPL), 1, "pub fn is_paused"),
         ("stray contract id in a tracked file fails", run_fixture(LIB_OK, extra={"notes.md": STRAY}), 1, STRAY),
         ("missing deployed-addresses heading fails", run_fixture(LIB_OK, readme="# fixture\n"), 1, "missing 'Deployed Addresses'"),
     ]

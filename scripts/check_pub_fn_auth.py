@@ -47,6 +47,41 @@ def is_permissionless(lines, index):
     return False
 
 
+def test_module_lines(lines):
+    """Line indexes belonging to `#[cfg(test)] mod ...` items only.
+
+    Other `#[cfg(test)]` items (e.g. `extern crate std;`, a `use`) gate just
+    themselves, so they must not exempt any code after them.
+    """
+    skip = set()
+    i = 0
+    while i < len(lines):
+        if not TEST_CFG.match(lines[i]):
+            i += 1
+            continue
+        j = i + 1
+        while j < len(lines) and (not lines[j].strip() or lines[j].lstrip().startswith(("//", "#["))):
+            j += 1
+        if j >= len(lines) or not re.match(r"^\s*(pub\s+)?mod\s+\w+", lines[j]):
+            i += 1
+            continue
+        if lines[j].rstrip().endswith(";"):
+            skip.update(range(i, j + 1))
+            i = j + 1
+            continue
+        depth, k, opened = 0, j, False
+        while k < len(lines):
+            code = lines[k].split("//", 1)[0]
+            depth += code.count("{") - code.count("}")
+            opened = opened or "{" in code
+            if opened and depth <= 0:
+                break
+            k += 1
+        skip.update(range(i, k + 1))
+        i = k + 1
+    return skip
+
+
 def fn_body(lines, start):
     code = "\n".join(line.split("//", 1)[0] for line in lines[start:])
     open_at = code.index("{")
@@ -124,8 +159,10 @@ def main():
     failures = []
     for path in sorted(ROOT.glob("contracts/*/src/lib.rs")):
         lines = path.read_text().splitlines()
-        end = next((i for i, line in enumerate(lines) if TEST_CFG.match(line)), len(lines))
-        for index, line in enumerate(lines[:end]):
+        skip = test_module_lines(lines)
+        for index, line in enumerate(lines):
+            if index in skip:
+                continue
             match = PUB_FN.match(line)
             if not match:
                 continue
