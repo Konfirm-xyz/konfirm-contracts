@@ -1,19 +1,52 @@
 # konfirm-contracts
 
-Four Soroban smart contracts backing [Konfirm](https://github.com/Konfirm-xyz/konfirm-backend), a non-custodial payment processor on Stellar. All four are deployed to Testnet (addresses below); none are currently called by the live checkout or cash-out flow in `konfirm-backend` — today's pilot moves value with plain Stellar classic payments, and these contracts are the on-chain layer that path is built toward.
+The Soroban smart contracts behind **Konfirm**: Stellar payment links that a merchant can trust. The customer pays from a Stellar wallet straight to the merchant's address, and Konfirm checks the payment on-chain before it says "paid". For freelancers, online sellers and small businesses that want to accept XLM, USDC or EURC without a processor holding their money. **Testnet beta only.**
 
-> Redeploying? See [RUNBOOK.md](RUNBOOK.md) for the full procedure, including what happens to in-flight treasury/channel state at cutover.
+- **Live app:** https://konfirm-web-beta-production.up.railway.app
+- **Live API health:** https://konfirm-api-beta-production.up.railway.app/health
+- **Code:** this repo (contracts) · [konfirm-backend](https://github.com/Konfirm-xyz/konfirm-backend) (API and reconciler) · [konfirm-frontend](https://github.com/Konfirm-xyz/konfirm-frontend) (web app). Use each repo's default `launch/*` branch; `main` is older.
+
+## Verify on testnet
+
+| Contract | ID | Deploy transaction (2026-12-29 UTC) | Wasm sha256 (first 16) |
+|---|---|---|---|
+| compliance | [`CCQ4KURL…SLFP`](https://stellar.expert/explorer/testnet/contract/CCQ4KURLTOKFCM3H4AGN4LGMLJIFZL2I3RDAUGSGSD77PFINK73NSLFP) | [`62c43670…`](https://horizon-testnet.stellar.org/transactions/62c43670bdb9b6d9a11576a5080d1ba0b8f37933ead73e9ab3c0276a23603918) | `b2c31da1c9b76e81` |
+| payment | [`CAA7HGJF…5EIC`](https://stellar.expert/explorer/testnet/contract/CAA7HGJFHABOFUT5ECIEFOGCEPVRT4URUZ37EPLUCRGV3V3GIOB35EIC) | [`5f537ef2…`](https://horizon-testnet.stellar.org/transactions/5f537ef25b67c2fb10208e714d4ad6d7c0330ab290c930041a5184ac930aae34) | `f93d7c04372fb09f` |
+| treasury | [`CCWZXMQD…W3SJ`](https://stellar.expert/explorer/testnet/contract/CCWZXMQD7VDZGAHMMI2MGH4FK2VT6Q2LKBFYPGPEWNVSIOEEFVJYW3SJ) | [`92e2fb71…`](https://horizon-testnet.stellar.org/transactions/92e2fb71fadf1f08d19b3f42bba2b7bc3d5ff0f28d250081b51a3c5bda55587e) | `7f953ece8701464e` |
+| channel | [`CCXCONRN…7PBO`](https://stellar.expert/explorer/testnet/contract/CCXCONRNVOVFBWFK6CVCGWZ2WNRFTUU4EFDET5TOQGHWYLPQZGI57PBO) | [`f302631c…`](https://horizon-testnet.stellar.org/transactions/f302631cac560a881e4262a55cd76e82685cc6936bc8f8e51fccbabbeba7f278) | `64806c31f28e76ca` |
+
+Full IDs are under [Deployed addresses](#deployed-addresses-testnet). To check that the deployed code is this source (with stellar CLI 27.1.0 the four hashes matched on 2026-12-31):
+
+```bash
+stellar contract build
+shasum -a 256 target/wasm32v1-none/release/konfirm_*.wasm
+stellar contract fetch --id <CONTRACT_ID> --network testnet --out-file onchain.wasm
+shasum -a 256 onchain.wasm
+```
+
+To read a payment attestation that the backend wrote on-chain (read-only, nothing is signed; `--source-account` is any funded testnet public key):
+
+```bash
+stellar contract invoke --network testnet --send=no \
+  --id CAA7HGJFHABOFUT5ECIEFOGCEPVRT4URUZ37EPLUCRGV3V3GIOB35EIC \
+  --source-account GBVCY2O3LIGMHGJKPNDHK7TYD4TOVSLVVVX4BL5RYVSJ5A6KLK25C2EE \
+  -- get_payment --payment_id 1
+```
+
+`--payment_id 1` returns `tx_hash` [`eb036f89…`](https://horizon-testnet.stellar.org/transactions/eb036f893f10d413b1970570e5dc835a0aa33a587e87f0927cbfef2f0a4d1460): a 1.25 XLM payment made through the live web app on 2026-12-31 (ledger 6544654). The returned `tx_hash` is the classic Stellar payment it attests. `amount` is the backend's USD-converted net value in stroops, not the amount of the asset paid.
+
+## Honest status
+
+- **Testnet only.** Not audited by a third party.
+- The hosted backend calls `compliance` (screening) and `payment` (attestation after the payment is confirmed). Payments themselves are classic Stellar payments and do not move through these contracts. `treasury` and `channel` are deployed but not part of checkout.
+- `compliance` cannot block a classic Stellar payment, and `channel` does not check it (see [`compliance`](#compliance)).
+- **Security notice:** earlier history of this repo contained a malicious VS Code auto-run task, removed from `main` in PR #274. See [advisory GHSA-fw77-9ghv-fmhx](https://github.com/Konfirm-xyz/konfirm-contracts/security/advisories/GHSA-fw77-9ghv-fmhx). The default branch does not contain the files. Do not check out old commits and open them in a VS Code-based editor.
+
+Design notes: [docs/architecture.md](docs/architecture.md). Redeploying: [RUNBOOK.md](RUNBOOK.md).
 
 ## Branch protection
 
-`main` is protected. The rule is declared in [`.github/branch-protection.json`](.github/branch-protection.json) and applied with:
-
-```bash
-gh api -X PUT repos/Konfirm-xyz/konfirm-contracts/branches/main/protection \
-  --input .github/branch-protection.json
-```
-
-It requires pull requests with at least one approving review, requires the CI `test` and `audit` status checks to be green (and up to date with `main`), and blocks force-pushes and branch deletion. Verify with `gh api repos/Konfirm-xyz/konfirm-contracts/branches/main/protection` (expects 200).
+`main` is protected in the GitHub settings (checked 2026-12-31). The `launch/*` default branch is not.
 
 ## Contracts
 
@@ -42,7 +75,7 @@ All four contracts are **immutable by design**: none exposes `update_current_con
 
 Default-allow: an address is permitted unless explicitly blocked. `clear_address` restores the default rather than leaving an explicit "allowed" entry.
 
-**Advisory, not enforced on-chain.** `compliance` is consulted off-chain by `konfirm-backend` (`isAllowedOnChain`) before it calls `payment::record_payment` or proposes a `treasury` settlement. The `payment`, `treasury`, and `channel` contracts never call `compliance`, so a blocked address is not rejected by them. Treat `compliance` as the screening source of truth for the backend, not as a hard on-chain gate. Wiring it in as a gate would mean passing the compliance contract ID into `payment` and `treasury` at initialization and checking `is_allowed` in `record_payment`, `propose_settlement`, and `execute_settlement`.
+**Where it is enforced.** `payment` (`record_payment`) and `treasury` check `is_allowed` on-chain once an admin has pointed them at this contract with `set_compliance`; without that call they skip the check. Both deployed instances below had `set_compliance` called. `channel` never calls `compliance`. `konfirm-backend` also screens off-chain before attesting. A payment from a customer to a merchant is a classic Stellar transaction, so no contract can block it.
 
 ### `payment`
 
@@ -50,6 +83,7 @@ Default-allow: an address is permitted unless explicitly blocked. `clear_address
 |---|---|
 | `__constructor` (deploy-time) | `(admin: Address)` |
 | `record_payment` | see `lib.rs` — writes a payment record |
+| `void_payment` / `is_voided` | `(payment_id: u64)` — void a record, and check it |
 | `mark_refunded` | `(payment_id: u64)` — rejects a second refund on the same ID |
 | `get_payment` | `(payment_id: u64) -> PaymentRecord` |
 | `set_admin` | `(current_admin: Address, new_admin: Address)` — both must authorize; not pause-gated |
@@ -94,31 +128,32 @@ The deployed instance uses `challenge_period_secs = 86400` (24 hours). Shorter/l
 
 ## Deployed addresses (Testnet)
 
-Redeployed 2026-10-22 (PRD M1) from commit `851fa1a1260c83a5d8dfd896b5f8c33932d26ab5` — the last commit confirmed to build and pass its full test suite. The tip of `main` at redeploy time (`1583b79`) did not compile; see [konfirm-contracts#237](https://github.com/Konfirm-xyz/konfirm-contracts/issues/237). Each address below was verified with `stellar contract info interface` against this exact source commit.
+Deployed 2026-12-29 UTC from commit `d6f32d4`.
 
 | Contract | Address |
 |---|---|
-| Compliance | `CCDMRUZ2JSP7LKGKE7MGOTLKM26IMX6OYJBD7XQHZPKFZMXKOZ32OZ7A` |
-| Payment | `CDUDDS5OZKJSB7UO7MYU6MMSUQ4YN5Z3UKFV6GSLDM2HYTMCH7LKRZRH` |
-| Treasury | `CDPSQANQMGKE4XRVRZHE57HBWKRJ6KKWAUJ6TBVMZYJ47GZTIOO2KLT4` |
-| Channel | `CCFIIEFAAYNKDABKKI2N5Z7MZDMQY7Q5BD6BMIZDE5SNKW6JCLC63GOC` |
+| Compliance | `CCQ4KURLTOKFCM3H4AGN4LGMLJIFZL2I3RDAUGSGSD77PFINK73NSLFP` |
+| Payment | `CAA7HGJFHABOFUT5ECIEFOGCEPVRT4URUZ37EPLUCRGV3V3GIOB35EIC` |
+| Treasury | `CCWZXMQD7VDZGAHMMI2MGH4FK2VT6Q2LKBFYPGPEWNVSIOEEFVJYW3SJ` |
+| Channel | `CCXCONRNVOVFBWFK6CVCGWZ2WNRFTUU4EFDET5TOQGHWYLPQZGI57PBO` |
 
-Deployer: `GAEMG5TVLEIQYCY3XB4EJT742DIE3FQO53RSESSYJQUZIWZOJQIZATJS`
+Admin of `compliance`, `treasury` and `channel` (deployer): `GBVCY2O3LIGMHGJKPNDHK7TYD4TOVSLVVVX4BL5RYVSJ5A6KLK25C2EE`. Admin of `payment` (facilitator): `GBJNBTCDBOJZJUG6ZTXKSWBC3ZZOVADDLJ5NLXIYOM4XTBXV2EP6ZI4T`.
 
-Treasury signers (2-of-3 threshold): `GAEMG5TVLEIQYCY3XB4EJT742DIE3FQO53RSESSYJQUZIWZOJQIZATJS`, `GBRUR4UZHKPQ76S4S7X7INENL6QJ4UGNFIQ3F6VAYJQZRO3F4XBZAIND`, `GCP57AJNZIVVTPPSD4MJ2SQDMTN4QEAUP64U2OZ4HXSAU4O4A6NOWY2Z`
+Treasury signers (2-of-3 threshold): `GCEQQ45GVJNOSJ6MNKM6Y4FMMFEX4RA7FDOI3J4SYFHSSLWRN7I5SU2E`, `GDSEKZYPGA4PHVMAXEZH2XHFS3TMC6ERI5PX2AQDD2SPDRIEUCAP5NSO`, `GA2CGFDI34ICN7JD2I3CEULX25KAJWI5BVEUEBV5CCLOL4FYV526CMMO`
 
-Treasury was initialized with the real testnet USDC SAC (`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`). The channel contract's token allowlist (`set_token_allowed`) was set for both testnet USDC (above) and testnet EURC (`CCUUDM434BMZMYWYDITHFXHDMIVTGGD6T2I5UKNX5BSLXLW7HVR4MCGZ`, derived from issuer `GB3Q6QDZYTHWT7E5PVS3W7FUT5GVAFC5KSZFFLPU25GO7VTC3NM2ZTVO` via `stellar contract id asset`).
+The treasury was deployed with the testnet USDC SAC (`CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA`).
+
+Superseded instances, still on testnet and still the built-in defaults in `konfirm-backend` when no contract IDs are set: compliance `CCDMRUZ2JSP7LKGKE7MGOTLKM26IMX6OYJBD7XQHZPKFZMXKOZ32OZ7A`, payment `CDUDDS5OZKJSB7UO7MYU6MMSUQ4YN5Z3UKFV6GSLDM2HYTMCH7LKRZRH`, treasury `CDPSQANQMGKE4XRVRZHE57HBWKRJ6KKWAUJ6TBVMZYJ47GZTIOO2KLT4`, channel `CCFIIEFAAYNKDABKKI2N5Z7MZDMQY7Q5BD6BMIZDE5SNKW6JCLC63GOC`.
 
 ## Tech stack
 
 - Rust, `soroban-sdk 27.0.5`
 - `#![no_std]` contracts — no heap allocation, no std library
-- 36 unit tests across the four contracts using `soroban-sdk`'s `testutils` (at `851fa1a`; the figure below was stale before this redeploy)
+- 64 unit tests across the four contracts using `soroban-sdk`'s `testutils`
 
 ## Prerequisites
 
-- Rust — the exact toolchain is pinned in `rust-toolchain.toml` (`channel = "1.82.0"`). `rustup` installs it automatically on a fresh checkout; no manual override is needed.
-- The `wasm32v1-none` target — **not** `wasm32-unknown-unknown`. `soroban-sdk 27` rejects `wasm32-unknown-unknown` on Rust 1.82+, so `rust-toolchain.toml` declares `wasm32v1-none` and `rustup` installs it for you. If you manage toolchains manually:
+- Rust via `rustup`: `rust-toolchain.toml` selects the `stable` channel and installs the `wasm32v1-none` target (**not** `wasm32-unknown-unknown`, which `soroban-sdk 27` rejects on current Rust). If you manage toolchains manually:
 
   ```bash
   rustup target add wasm32v1-none
@@ -131,7 +166,7 @@ Treasury was initialized with the real testnet USDC SAC (`CBIELTK6YBZJU5UP2WWQEU
 cargo test --all --features testutils
 ```
 
-The `testutils` feature must be enabled. Plain `cargo test` fails to compile, because the test code imports `soroban_sdk::testutils`. CI runs the command above.
+CI runs the command above (64 tests passed on 2026-12-31).
 
 ```bash
 stellar contract build
