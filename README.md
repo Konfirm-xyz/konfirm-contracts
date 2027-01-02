@@ -42,7 +42,13 @@ All four contracts are **immutable by design**: none exposes `update_current_con
 
 Default-allow: an address is permitted unless explicitly blocked. `clear_address` restores the default rather than leaving an explicit "allowed" entry.
 
-**Advisory, not enforced on-chain.** `compliance` is consulted off-chain by `konfirm-backend` (`isAllowedOnChain`) before it calls `payment::record_payment` or proposes a `treasury` settlement. The `payment`, `treasury`, and `channel` contracts never call `compliance`, so a blocked address is not rejected by them. Treat `compliance` as the screening source of truth for the backend, not as a hard on-chain gate. Wiring it in as a gate would mean passing the compliance contract ID into `payment` and `treasury` at initialization and checking `is_allowed` in `record_payment`, `propose_settlement`, and `execute_settlement`.
+**Advisory by default; enforced on-chain once configured, for `payment`, `treasury`, and `channel` alike.** `compliance` is also consulted off-chain by `konfirm-backend` (`isAllowedOnChain`) before it calls `payment::record_payment` or proposes a `treasury` settlement. But `payment`, `treasury`, and `channel` each additionally have their own admin-only `set_compliance(compliance: Address)`, pointing them at a `compliance` deployment. Once set, each contract calls `is_allowed` on-chain before it moves or commits funds, and rejects with `ComplianceBlocked` if the configured contract reports an address blocked:
+
+- `payment::record_payment` checks both `merchant` and `payer`.
+- `treasury::propose_settlement` and `execute_settlement` each check the settlement's `merchant` (two independent checks — a merchant cleared at proposal time can still be blocked by execution time).
+- `channel::open_channel` and `top_up` each check both the channel's `payer` and `payee` — the two points where new exposure is created. `checkpoint` and `finalize_close` are deliberately **not** gated: like `pause`, compliance enforcement only blocks new exposure, never a withdrawal someone can already prove is owed to them.
+
+Before `set_compliance` is called, a contract's compliance check is a no-op (advisory-only), so existing deployments keep working unchanged until the admin opts in. Treat `compliance` as the screening source of truth for the backend either way.
 
 ### `payment`
 
@@ -52,6 +58,7 @@ Default-allow: an address is permitted unless explicitly blocked. `clear_address
 | `record_payment` | see `lib.rs` — writes a payment record |
 | `mark_refunded` | `(payment_id: u64)` — rejects a second refund on the same ID |
 | `get_payment` | `(payment_id: u64) -> PaymentRecord` |
+| `set_compliance` | `(compliance: Address)` — admin-only; `record_payment` checks both `merchant` and `payer` against it once set |
 | `set_admin` | `(current_admin: Address, new_admin: Address)` — both must authorize; not pause-gated |
 | `pause` / `unpause` | `()` |
 
@@ -60,6 +67,7 @@ Default-allow: an address is permitted unless explicitly blocked. `clear_address
 | Function | Signature |
 |---|---|
 | `initialize` | signer set + threshold |
+| `set_compliance` | `(compliance: Address)` — admin-only; `propose_settlement`/`execute_settlement` each independently check the merchant against it once set |
 | `propose_settlement` | creates a pending settlement |
 | `approve_settlement` | `(signer: Address, settlement_id: u64)` — rejects non-signers and double-approval |
 | `execute_settlement` | `(caller: Address, settlement_id: u64)` — caller must be a signer; only once threshold is met; rejects double-execution |
@@ -81,12 +89,13 @@ Deployed with a 2-of-3 threshold (see [Deployed addresses](#deployed-addresses-t
 | `initiate_close` / `finalize_close` | unilateral close, respecting the challenge period; refunds the remainder once it elapses |
 | `hold_channel` / `release_hold` | freezes/unfreezes checkpointing without closing |
 | `get_channel_info` | `(channel_id: u64) -> Channel` |
+| `set_compliance` | `(compliance: Address)` — admin-only; `open_channel`/`top_up` each check both `payer` and `payee` against it once set |
 | `set_admin` | `(current_admin: Address, new_admin: Address)` — both must authorize; not pause-gated |
 | `pause` / `unpause` | `()` |
 
 **Pause scope.** Pause exists to stop new exposure, not to freeze funds someone can already prove is owed to them. Only `open_channel` and `top_up` check the pause flag. `checkpoint`, `hold_channel`, `release_hold`, `initiate_close`, and `finalize_close` are deliberately not pause-gated — pausing must never block a withdrawal or close that a party can already prove is owed. This matches the module doc in `contracts/channel/src/lib.rs`.
 
-Signed checkpoint messages are domain-separated with `DOMAIN_TAG = b"KONFIRM_CHAN_V1"` (15 bytes) prefixed onto the signing payload. The full payload is `DOMAIN_TAG || channel_id (u64 BE) || nonce (u64 BE) || cumulative_amount (i128 BE)` — it does **not** include the contract's own address. Because `DOMAIN_TAG` is a compile-time constant identical across every deployment of the same source, this prevents replay across `(channel_id, nonce, cumulative_amount)` within a single deployed instance, but it does **not** prevent replay of a signature against a different deployment of the same contract. Binding `env.current_contract_address()` into the payload would close that gap; that change is tracked separately.
+Signed checkpoint messages are domain-separated with `DOMAIN_TAG = b"KONFIRM_CHAN_V1"` (15 bytes) prefixed onto the signing payload. The full payload is `DOMAIN_TAG || contract_address (56-byte strkey) || channel_id (u64 BE) || nonce (u64 BE) || cumulative_amount (i128 BE)` (see `claim_payload` in `contracts/channel/src/lib.rs`). Binding `env.current_contract_address()` into the payload means a signature is only ever valid for the exact deployed instance it was signed against — it cannot be replayed against a different deployment of the same contract source.
 
 The deployed instance uses `challenge_period_secs = 86400` (24 hours). Shorter/longer periods for lower/higher-value channels are a deployment decision, not a contract feature. The contract enforces one constraint only: the value must be greater than zero. `initialize` returns `InvalidChallengePeriod` for `0`. A zero period would let `finalize_close` succeed in the same ledger as `initiate_close`, which leaves the payee no window to checkpoint a higher claim.
 
